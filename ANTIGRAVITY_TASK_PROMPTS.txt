@@ -1,0 +1,59 @@
+================================================================================
+GMYExploreManager (包名: com.gmy.exploremanager) 
+电脑端 Android Studio / Antigravity 分阶段傻瓜式执行指令集
+================================================================================
+
+使用说明：
+当你把网盘里的 `文件管理项目` 下载到你的 Windows 11 电脑后，在 Android Studio 或 Antigravity 中按顺序复制以下【阶段指令】交给 AI 助手或按步骤操作，即可零报错完成模块组装。
+
+--------------------------------------------------------------------------------
+【阶段一指令：初始化 com.gmy.exploremanager 基础工程与合并 MaterialFiles 底座】
+--------------------------------------------------------------------------------
+请帮我基于当前工作区下的 `gmyexploremanager` 工程骨架与 `MaterialFiles-master` 源码进行整合：
+1. 确保 `app/build.gradle.kts` 中的 `namespace` 和 `applicationId` 严格设置为 `"com.gmy.exploremanager"`。
+2. 保留 `gmyexploremanager/app/src/main/java/com/gmy/exploremanager/` 下已经写好的四大核心模块源码：
+   - `core/model/FileModels.kt`
+   - `feature/storage/StorageAnalyzerEngine.kt` 与 `StoragePieChartScreen.kt`
+   - `feature/organizer/SmartFileOrganizer.kt`
+   - `feature/localsend/LocalSendProtocolEngine.kt` 与 `LocalSendScreen.kt`
+   - `feature/viewer/UniversalViewerRouter.kt`
+3. 将 `MaterialFiles-master/app/src/main/java/me/zhanghai/android/files/provider/` 下的 Java NIO.2 文件系统实现（linux、root、shizuku、archive、smb、ftp、sftp、webdav）迁移或作为子模块 `:core:filesystem` 引入，使 `FileExplorerViewModel.kt` 可以直接通过 `Paths.get(...)` 访问普通目录、压缩包内部以及 Shizuku 授权下的 `/sdcard/Android/data` 目录。
+4. 检查 `AndroidManifest.xml`，确保包含 `MANAGE_EXTERNAL_STORAGE`、`INTERNET`、`ACCESS_WIFI_STATE`、`CHANGE_WIFI_MULTICAST_STATE` 以及 `FOREGROUND_SERVICE_DATA_SYNC` 权限。
+
+--------------------------------------------------------------------------------
+【阶段二指令：完善手机存储饼状图分析与智能文件整理页】
+--------------------------------------------------------------------------------
+请检查并完善 `com.gmy.exploremanager.feature.storage` 与 `com.gmy.exploremanager.feature.organizer` 包下的代码：
+1. 在 `StorageAnalyzerEngine.kt` 中：
+   - 确保使用 `StorageStatsManager.getTotalBytes(StorageManager.UUID_DEFAULT)` 与 `getFreeBytes` 读取手机真实物理总容量与已用容量。
+   - 在 `Dispatchers.IO` 线程池中使用流式目录遍历，统计 `VIDEO`、`IMAGE`、`DOCUMENT`、`AUDIO`、`ARCHIVE_APK`、`APP_CACHE`（重点扫描 `Android/media/com.tencent.mm`、`Tencent/MicroMsg/Download`）、`OTHER` 七大分类的字节数、文件数，以及体积大于 100MB 的 Top 50 大文件列表。
+2. 在 `StoragePieChartScreen.kt` 中：
+   - 使用 Jetpack Compose `Canvas` 渲染环形饼状图（Donut Chart），支持手指点击对应颜色的扇区高亮展开该分类详情卡片。
+   - 底部挂载 `SmartFileOrganizer.kt` 的四个快捷整理按钮：【一键按类型整理 Download】、【清理全盘空文件夹】、【清理已安装 APK 包】、【重复文件 SHA-256 查重】、【Root/Shizuku 闪存 fstrim 提速】。
+   - 每次执行移动或整理操作前，必须先生成 `OrganizePreviewPlan` 预览弹窗，用户确认后再执行，并将原路径与目标路径写入 `organize_undo_log.json` 支持一键撤销。
+
+--------------------------------------------------------------------------------
+【阶段三指令：合入 localsend-kotlin-main 跨设备局域网互传模块】
+--------------------------------------------------------------------------------
+请将同级目录 `localsend-kotlin-main` 中的 LocalSend Protocol v2 核心传输逻辑合入 `com.gmy.exploremanager.feature.localsend`：
+1. 保持与官方 LocalSend 桌面端（Windows/macOS/Linux）及手机端的 100% 协议兼容：
+   - UDP 组播地址：`224.0.0.167`，端口：`53317`，发送与监听 `/api/localsend/v2/register` 广播报文。
+   - 内嵌 Ktor / OkHttp 服务端监听 `53317` 端口（支持动态生成自签名 TLS 证书与 SHA-256 指纹校验）：
+     - `POST /api/localsend/v2/register`
+     - `POST /api/localsend/v2/prepare-upload`
+     - `POST /api/localsend/v2/upload`
+     - `POST /api/localsend/v2/cancel`
+2. 在文件浏览列表的多选工具栏（Selection Action Bar）中增加“LocalSend 快传”图标，点击后直接弹出 `LocalSendScreen` 设备雷达面板，点击局域网内的电脑或手机即可发起多文件并发流式传输。
+
+--------------------------------------------------------------------------------
+【阶段四指令：合入 gander-main、nextplayer-main、zoomimage-main 与 PhotoEditor-master】
+--------------------------------------------------------------------------------
+请将同级目录下的四个预览与编辑开源项目整合到 `com.gmy.exploremanager.feature.viewer.UniversalViewerRouter`：
+1. 文档秒开（来自 `gander-main`）：
+   - 将 `gander-main/app/src/main/assets/viewer/` 完整复制到 `app/src/main/assets/viewer/`。
+   - 当 `UniversalViewerRouter.openFile()` 识别到 `.pdf`、`.docx`、`.doc`、`.xlsx`、`.pptx`、`.md`、`.txt`、`.json`、`.xml`、`.kt` 时，启动内建离线文档预览 Activity，保留 Gander 的夜间反色模式、页码跳转、文档内搜索以及中文 GBK/UTF-8 编码自动探测。
+2. 图片超清缩放与涂鸦裁剪（来自 `zoomimage-main` + `PhotoEditor-master`）：
+   - 当识别到图片格式（`.jpg`, `.png`, `.webp`, `.heic`, `.bmp`）时，使用 `zoomimage` 的分块采样组件实现超大图及长截图的零卡顿手势缩放，支持左右滑动切换同目录上/下一张图片。
+   - 顶部工具栏提供“编辑”按钮，点击后调用 `PhotoEditor-master/photoeditor` 模块，支持自由画笔标记、矩形/箭头批注、文字添加、90度旋转裁剪，并支持“覆盖原图”或“另存为副本”。
+3. 音视频内建播放（来自 `nextplayer-main`）：
+   - 当识别到音视频格式（`.mp4`, `.mkv`, `.avi`, `.mov`, `.mp3`, `.flac`, `.wav`, `.m4a`）时，调用内建 Media3 ExoPlayer 播放页，支持手势调亮度/音量、倍速播放、字幕切换与后台小窗播放。

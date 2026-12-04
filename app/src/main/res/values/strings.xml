@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">GMY文件管理</string>
+    <string name="localsend_tile_label">GMY快传</string>
+</resources>
