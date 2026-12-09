@@ -1079,6 +1079,206 @@ object SafeVaultCryptoEngine {
         }
     }
 
+    fun sealArbitraryPassword(context: Context, passwordChars: CharArray): Pair<String, String> {
+        return SealedPasswordKeystore.sealChars(context, passwordChars)
+    }
+
+    fun unsealArbitraryPassword(context: Context, cipherB64: String, ivB64: String): CharArray? {
+        return SealedPasswordKeystore.unsealToChars(
+            context,
+            SealedPasswordEntry(
+                id = "",
+                label = "",
+                cipherB64 = cipherB64,
+                ivB64 = ivB64,
+                createdAtMs = 0L,
+                selectedAtMs = 0L,
+                isSelectedForDefault = false,
+                shortFingerprint = ""
+            )
+        )
+    }
+
+    fun derivePasswordVerifierHash(passwordChars: CharArray, salt: ByteArray): ByteArray {
+        val spec = PBEKeySpec(passwordChars, salt, VaultKdfMode.PBKDF2_SHA512.iterations, 256)
+        return try {
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA512").generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
+    }
+
+    fun encryptSmallBlob(plainBytes: ByteArray, passwordChars: CharArray): ByteArray {
+        val random = SecureRandom()
+        val salt = ByteArray(SALT_BYTES).apply { random.nextBytes(this) }
+        val baseNonce = ByteArray(NONCE_BYTES).apply { random.nextBytes(this) }
+        val keyMaterial = deriveKeyMaterial(passwordChars, salt, VaultCipherAlgorithm.AES_256_GCM, VaultKdfMode.PBKDF2_SHA512)
+        val baos = java.io.ByteArrayOutputStream()
+        return try {
+            DataOutputStream(baos).use { dos ->
+                dos.write(MAGIC)
+                dos.writeByte(FORMAT_VERSION_V2.toInt())
+                dos.writeByte(VaultCipherAlgorithm.AES_256_GCM.id.toInt())
+                dos.writeByte(VaultKdfMode.PBKDF2_SHA512.id.toInt())
+                dos.write(salt)
+                dos.write(baseNonce)
+                writeEncryptedChunk(dos, VaultCipherAlgorithm.AES_256_GCM, keyMaterial, baseNonce, 0L, plainBytes, plainBytes.size)
+                dos.flush()
+            }
+            baos.toByteArray()
+        } finally {
+            keyMaterial.wipe()
+        }
+    }
+
+    fun decryptSmallBlob(cipherBytes: ByteArray, passwordChars: CharArray): ByteArray? {
+        return runCatching {
+            DataInputStream(java.io.ByteArrayInputStream(cipherBytes)).use { dis ->
+                val magicRead = ByteArray(MAGIC.size)
+                dis.readFully(magicRead)
+                if (!magicRead.contentEquals(MAGIC)) return@runCatching null
+                val ver = dis.readByte()
+                if (ver != FORMAT_VERSION_V2) return@runCatching null
+                val alg = VaultCipherAlgorithm.fromId(dis.readByte())
+                val kdf = VaultKdfMode.fromId(dis.readByte())
+                val salt = ByteArray(SALT_BYTES)
+                val baseNonce = ByteArray(NONCE_BYTES)
+                dis.readFully(salt)
+                dis.readFully(baseNonce)
+                val keyMaterial = deriveKeyMaterial(passwordChars, salt, alg, kdf)
+                try {
+                    readAndDecryptChunk(dis, alg, keyMaterial, baseNonce, chunkIndex = 0L)
+                } finally {
+                    keyMaterial.wipe()
+                }
+            }
+        }.getOrNull()
+    }
+
+    suspend fun encryptSingleFileToCustomPath(
+        sourceFile: File,
+        destFile: File,
+        passwordChars: CharArray,
+        extraMeta: Map<String, String> = emptyMap(),
+        deleteSourceAfterSuccess: Boolean = false
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!sourceFile.exists() || !sourceFile.isFile) return@withContext false
+        destFile.parentFile?.mkdirs()
+        val tempFile = File(destFile.parentFile, ".${destFile.name}.${System.nanoTime()}.tmp")
+        val alg = VaultCipherAlgorithm.AES_256_GCM
+        val kdf = VaultKdfMode.PBKDF2_SHA512
+        val random = SecureRandom()
+        val salt = ByteArray(SALT_BYTES).apply { random.nextBytes(this) }
+        val baseNonce = ByteArray(NONCE_BYTES).apply { random.nextBytes(this) }
+        val keyMaterial = deriveKeyMaterial(passwordChars, salt, alg, kdf)
+        try {
+            val metaJson = JSONObject().apply {
+                put("originalName", sourceFile.name)
+                put("isDirectoryBundle", false)
+                put("originalBytes", sourceFile.length())
+                put("itemCount", 1)
+                put("createdAtMs", System.currentTimeMillis())
+                extraMeta.forEach { (k, v) -> put(k, v) }
+            }.toString().toByteArray(Charsets.UTF_8)
+
+            DataOutputStream(BufferedOutputStream(FileOutputStream(tempFile), 64 * 1024)).use { dos ->
+                dos.write(MAGIC)
+                dos.writeByte(FORMAT_VERSION_V2.toInt())
+                dos.writeByte(alg.id.toInt())
+                dos.writeByte(kdf.id.toInt())
+                dos.write(salt)
+                dos.write(baseNonce)
+                writeEncryptedChunk(dos, alg, keyMaterial, baseNonce, chunkIndex = 0L, plain = metaJson, length = metaJson.size)
+
+                val chunkOut = ChunkedCryptoOutputStream(dos, alg, keyMaterial, baseNonce, startChunkIndex = 1L)
+                val buf = ByteArray(64 * 1024)
+                BufferedInputStream(FileInputStream(sourceFile), 64 * 1024).use { bis ->
+                    var read: Int
+                    while (bis.read(buf).also { read = it } != -1) {
+                        chunkOut.write(buf, 0, read)
+                    }
+                }
+                chunkOut.finishData()
+                dos.flush()
+            }
+
+            if (!tempFile.renameTo(destFile)) {
+                tempFile.copyTo(destFile, overwrite = true)
+                tempFile.delete()
+            }
+
+            if (deleteSourceAfterSuccess && destFile.exists() && destFile.length() > MAGIC.size) {
+                runCatching { sourceFile.delete() }
+            }
+            true
+        } catch (t: Throwable) {
+            runCatching { tempFile.delete() }
+            throw t
+        } finally {
+            keyMaterial.wipe()
+        }
+    }
+
+    suspend fun peekStealthMetadataHeader(
+        cipherFile: File,
+        passwordChars: CharArray
+    ): JSONObject? = withContext(Dispatchers.IO) {
+        if (!cipherFile.exists() || !cipherFile.isFile || cipherFile.length() < MAGIC.size + 3) return@withContext null
+        runCatching {
+            DataInputStream(BufferedInputStream(FileInputStream(cipherFile), 8 * 1024)).use { dis ->
+                val magicRead = ByteArray(MAGIC.size)
+                dis.readFully(magicRead)
+                if (!magicRead.contentEquals(MAGIC)) return@runCatching null
+                val ver = dis.readByte()
+                val alg: VaultCipherAlgorithm
+                val kdf: VaultKdfMode
+                when (ver) {
+                    FORMAT_VERSION_V1 -> {
+                        alg = VaultCipherAlgorithm.AES_256_GCM
+                        kdf = VaultKdfMode.PBKDF2_SHA512
+                    }
+                    FORMAT_VERSION_V2 -> {
+                        alg = VaultCipherAlgorithm.fromId(dis.readByte())
+                        kdf = VaultKdfMode.fromId(dis.readByte())
+                    }
+                    else -> return@runCatching null
+                }
+                val salt = ByteArray(SALT_BYTES)
+                val baseNonce = ByteArray(NONCE_BYTES)
+                dis.readFully(salt)
+                dis.readFully(baseNonce)
+                val keyMaterial = deriveKeyMaterial(passwordChars, salt, alg, kdf)
+                try {
+                    val metaPlain = readAndDecryptChunk(dis, alg, keyMaterial, baseNonce, chunkIndex = 0L)
+                        ?: return@runCatching null
+                    JSONObject(String(metaPlain, Charsets.UTF_8))
+                } finally {
+                    keyMaterial.wipe()
+                }
+            }
+        }.getOrNull()
+    }
+
+    suspend fun decryptStealthToDir(
+        cipherFile: File,
+        targetBaseDir: File,
+        passwordChars: CharArray,
+        isTemporaryPreview: Boolean,
+        allowOverwriteExisting: Boolean,
+        deleteCipherAfterSuccess: Boolean = false
+    ): VaultDecryptResult {
+        return decryptInternal(
+            cipherFile = cipherFile,
+            passwordChars = passwordChars,
+            targetBaseDir = targetBaseDir,
+            deleteCipherAfterSuccess = deleteCipherAfterSuccess,
+            isTemporaryPreview = isTemporaryPreview,
+            allowOverwriteExisting = allowOverwriteExisting,
+            recordInSessionCache = false,
+            onProgress = { _, _, _ -> }
+        )
+    }
+
     suspend fun decryptToPreviewCache(
         context: Context,
         cipherFile: File,
@@ -1096,6 +1296,7 @@ object SafeVaultCryptoEngine {
             deleteCipherAfterSuccess = false,
             isTemporaryPreview = true,
             allowOverwriteExisting = true,
+            recordInSessionCache = true,
             onProgress = onProgress
         )
     }
@@ -1120,6 +1321,7 @@ object SafeVaultCryptoEngine {
             deleteCipherAfterSuccess = deleteCipherAfterSuccess,
             isTemporaryPreview = false,
             allowOverwriteExisting = false,
+            recordInSessionCache = true,
             onProgress = onProgress
         )
     }
@@ -1131,6 +1333,7 @@ object SafeVaultCryptoEngine {
         deleteCipherAfterSuccess: Boolean,
         isTemporaryPreview: Boolean,
         allowOverwriteExisting: Boolean,
+        recordInSessionCache: Boolean = true,
         onProgress: (processedBytes: Long, totalBytes: Long, stageLabel: String) -> Unit
     ): VaultDecryptResult = withContext(Dispatchers.IO) {
         require(cipherFile.exists() && cipherFile.isFile) { "待解密文件不存在" }
@@ -1175,7 +1378,9 @@ object SafeVaultCryptoEngine {
                     ?: throw IllegalStateException("加密文件元数据缺失")
 
                 // 密钥验证通过！仅记入当前软件运行内存会话（退出软件后清除）
-                SessionVaultPasswordCache.recordVerified(passwordChars)
+                if (recordInSessionCache) {
+                    SessionVaultPasswordCache.recordVerified(passwordChars)
+                }
 
                 val metaJson = JSONObject(String(metaPlain, Charsets.UTF_8))
                 val header = VaultMetadataHeader(

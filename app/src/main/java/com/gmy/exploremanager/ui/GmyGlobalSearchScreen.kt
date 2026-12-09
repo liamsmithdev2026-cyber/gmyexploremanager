@@ -476,14 +476,15 @@ fun GmyGlobalSearchScreen(
             ) { isBlankQuery ->
                 if (isBlankQuery) {
                     if (!showHistoryEnabled || historyItems.isEmpty()) {
-                        // 对标 720×1600 逐帧动画：居中放大镜红点矢量入场动画 + 「无搜索历史」
+                        // 居中偏上放大镜红点矢量入场动画（避开底部弹出键盘遮挡）
                         Box(
                             modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
+                            contentAlignment = Alignment.TopCenter
                         ) {
                             SearchEmptyStateAnimation(
                                 playTrigger = historyReplayTick,
-                                label = "无搜索历史"
+                                label = "无搜索历史",
+                                modifier = Modifier.padding(top = 56.dp)
                             )
                         }
                     } else {
@@ -833,18 +834,20 @@ fun GmyGlobalSearchScreen(
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth(),
-                                contentAlignment = Alignment.Center
+                                contentAlignment = Alignment.TopCenter
                             ) {
                                 if (isScanningDirsForFolderTab) {
                                     Text(
                                         text = "正在搜索文件夹...",
                                         color = GmyColors.TextSecondary,
-                                        fontSize = 14.sp
+                                        fontSize = 14.sp,
+                                        modifier = Modifier.padding(top = 56.dp)
                                     )
                                 } else {
                                     SearchEmptyStateAnimation(
                                         playTrigger = emptyTrigger,
-                                        label = "无内容"
+                                        label = "无内容",
+                                        modifier = Modifier.padding(top = 56.dp)
                                     )
                                 }
                             }
@@ -1153,7 +1156,7 @@ private object GmySearchDirectoryIndexCache {
     }
 }
 
-private fun buildHighlightedMatchText(
+internal fun buildHighlightedMatchText(
     text: String,
     query: String,
     highlightColor: Color
@@ -1177,7 +1180,7 @@ private fun buildHighlightedMatchText(
     }
 }
 
-private fun formatSearchItemDate(ts: Long): String {
+internal fun formatSearchItemDate(ts: Long): String {
     val safe = if (ts > 0L) ts else System.currentTimeMillis()
     return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(safe))
 }

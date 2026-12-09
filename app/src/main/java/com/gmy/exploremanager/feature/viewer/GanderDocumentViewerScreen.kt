@@ -189,6 +189,10 @@ import org.xmlpull.v1.XmlPullParserFactory
 import java.io.File
 import java.io.StringReader
 import java.nio.charset.Charset
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.regex.PatternSyntaxException
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -245,6 +249,7 @@ class EditorDocumentSession(
     var currentPageIndex by mutableIntStateOf(0)
     var scrollValue by mutableIntStateOf(0)
     var lastKnownModified by mutableLongStateOf(initialLastModified)
+    var isNewUnsavedDraft by mutableStateOf(false)
     var syntaxExtOverride by mutableStateOf<String?>(null)
     val cursorBackStack = mutableStateListOf<Int>()
     val cursorForwardStack = mutableStateListOf<Int>()
@@ -609,6 +614,7 @@ private fun createGmyMjPdfView(
 
 object GmyTextEditorSessionManager {
     val sessions: SnapshotStateList<EditorDocumentSession> = mutableStateListOf()
+    val pendingDraftPaths: MutableSet<String> = mutableSetOf()
     var activeSessionPath by mutableStateOf<String?>(null)
     var isMinimized by mutableStateOf(false)
     var floatingBubbleYOffsetPx by mutableFloatStateOf(0f)
@@ -692,7 +698,9 @@ object GmyTextEditorSessionManager {
             initialCharset = decoded.charset,
             initialCharsetName = decoded.charsetDisplayName,
             initialLastModified = fileObj.lastModified()
-        )
+        ).apply {
+            isNewUnsavedDraft = pendingDraftPaths.remove(fileItem.path) || !fileObj.exists()
+        }
         sessions.add(session)
         activeSessionPath = fileItem.path
         return session
@@ -727,6 +735,7 @@ object GmyTextEditorSessionManager {
         if (finalOk) {
             session.originalText = session.textFieldValue.text
             session.lastKnownModified = targetFile.lastModified()
+            session.isNewUnsavedDraft = false
         }
         return finalOk
     }
@@ -5097,6 +5106,9 @@ private fun MtStyleTextCodeEditorScreen(
             isLoading = true
             val decoded = withContext(Dispatchers.IO) {
                 val f = File(initialFileItem.path)
+                if (!f.exists()) {
+                    return@withContext TextEncodingDetector.DecodedTextResult(Charsets.UTF_8, "UTF-8", "")
+                }
                 val res = TextEncodingDetector.readTextAutoCharset(f, maxPreviewBytes = 4 * 1024 * 1024)
                 if (res.content.isNotEmpty() || f.length() == 0L) {
                     res
@@ -5165,6 +5177,17 @@ private fun MtStyleTextCodeEditorScreen(
     var showCustomizeFloatingDialog by remember { mutableStateOf(false) }
     var showFileStatsDialog by remember { mutableStateOf(false) }
     var showUnsavedExitDialog by remember { mutableStateOf(false) }
+    var showSubHeaderBar by remember(currentFileItem.path) { mutableStateOf(true) }
+    var searchCaseSensitive by remember { mutableStateOf(false) }
+    var searchWholeWord by remember { mutableStateOf(false) }
+    var searchUseRegex by remember { mutableStateOf(false) }
+    var currentMatchIndex by remember { mutableIntStateOf(-1) }
+    var showReplaceRow by remember { mutableStateOf(false) }
+    var showExtractMenu by remember { mutableStateOf(false) }
+    var showExtractExprDialog by remember { mutableStateOf(false) }
+    var extractMode by remember { mutableStateOf("LINE") }
+    var customExtractTemplate by remember { mutableStateOf("$0") }
+    var extractedPreviewText by remember { mutableStateOf<String?>(null) }
     var showExternalModifiedDialog by remember { mutableStateOf(false) }
     var showExternalDeletedDialog by remember { mutableStateOf(false) }
     var toastBanner by remember { mutableStateOf<String?>(null) }
@@ -5175,7 +5198,7 @@ private fun MtStyleTextCodeEditorScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 val f = File(currentFileItem.path)
-                if (!f.exists() && settings.detectFileDeleted) {
+                if (!activeSession.isNewUnsavedDraft && !f.exists() && settings.detectFileDeleted) {
                     showExternalDeletedDialog = true
                 } else if (f.exists() && settings.detectFileModified) {
                     val diskMod = f.lastModified()
@@ -5191,6 +5214,51 @@ private fun MtStyleTextCodeEditorScreen(
 
     // 大文件自动分页逻辑（1000001545.jpg「自动分页大小」）
     val fullText = activeSession.textFieldValue.text
+    val searchResult = remember(fullText, searchKeyword, searchCaseSensitive, searchWholeWord, searchUseRegex) {
+        computeEditorSearchMatches(
+            text = fullText,
+            query = searchKeyword,
+            caseSensitive = searchCaseSensitive,
+            wholeWord = searchWholeWord,
+            useRegex = searchUseRegex
+        )
+    }
+    LaunchedEffect(searchResult) {
+        currentMatchIndex = if (searchResult.matches.isNotEmpty()) 0 else -1
+    }
+
+    // 自动保存：内容有修改且非空新建草稿时，防抖 450ms 自动落盘
+    LaunchedEffect(activeSession.fileItem.path, fullText, activeSession.isPinnedReadOnly) {
+        if (!activeSession.isPinnedReadOnly && activeSession.isDirty) {
+            if (activeSession.isNewUnsavedDraft && fullText.isBlank()) {
+                return@LaunchedEffect
+            }
+            delay(450L)
+            withContext(Dispatchers.IO) {
+                GmyTextEditorSessionManager.saveSessionToDisk(context, activeSession)
+            }
+        }
+    }
+
+    // 切后台或组件销毁时立即自动保存（空白新建草稿不保存）
+    DisposableEffect(lifecycleOwner, activeSession.fileItem.path) {
+        val saveNowIfNeeded = {
+            val txt = activeSession.textFieldValue.text
+            if (activeSession.isDirty && !(activeSession.isNewUnsavedDraft && txt.isBlank())) {
+                GmyTextEditorSessionManager.saveSessionToDisk(context, activeSession)
+            }
+        }
+        val pauseObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                saveNowIfNeeded()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(pauseObserver)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(pauseObserver)
+            saveNowIfNeeded()
+        }
+    }
     val pageSize = settings.autoPageSizeChars.coerceAtLeast(50_000)
     val totalPages = remember(fullText.length, pageSize) {
         max(1, (fullText.length + pageSize - 1) / pageSize)
@@ -5257,16 +5325,25 @@ private fun MtStyleTextCodeEditorScreen(
         return
     }
 
-    // 返回键拦截：抽屉关闭 -> 改动未保存询问 -> 双击退出确认
+    // 返回键拦截：抽屉关闭 -> 空白草稿直接丢弃 / 非空自动保存 -> 双击退出确认
+    val closeOrSaveBeforeExit: () -> Unit = {
+        val txt = activeSession.textFieldValue.text
+        if (activeSession.isNewUnsavedDraft && txt.isBlank()) {
+            runCatching { File(activeSession.fileItem.path).delete() }
+            GmyTextEditorSessionManager.closeSession(currentFileItem.path)
+        } else if (activeSession.isDirty) {
+            GmyTextEditorSessionManager.saveSessionToDisk(context, activeSession)
+        }
+    }
+
     val handleExitEditor: () -> Unit = {
         when {
             showLeftDrawer -> showLeftDrawer = false
-            activeSession.isDirty && settings.newFileRetentionMode == "退出时不保留" -> {
-                showUnsavedExitDialog = true
-            }
+            extractedPreviewText != null -> extractedPreviewText = null
             settings.doubleBackToExit -> {
                 val now = System.currentTimeMillis()
                 if (now - lastBackPressMs < 2000L) {
+                    closeOrSaveBeforeExit()
                     onBack()
                 } else {
                     lastBackPressMs = now
@@ -5274,7 +5351,8 @@ private fun MtStyleTextCodeEditorScreen(
                 }
             }
             else -> {
-                if (settings.newFileRetentionMode == "退出时不保留" && !activeSession.isDirty) {
+                closeOrSaveBeforeExit()
+                if (settings.newFileRetentionMode == "退出时不保留") {
                     GmyTextEditorSessionManager.closeSession(currentFileItem.path)
                 }
                 onBack()
@@ -5389,20 +5467,6 @@ private fun MtStyleTextCodeEditorScreen(
                             )
                         }
 
-                        // 📌 固定 / 只读切换
-                        IconButton(
-                            onClick = {
-                                activeSession.isPinnedReadOnly = !activeSession.isPinnedReadOnly
-                                toastBanner = if (activeSession.isPinnedReadOnly) "已锁定为只读模式" else "已解除只读锁定，可自由编辑"
-                            }
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.PushPin,
-                                contentDescription = "锁定/固定",
-                                tint = if (activeSession.isPinnedReadOnly) Color(0xFF0D9FF6) else Color.White.copy(alpha = 0.85f)
-                            )
-                        }
-
                         // 👁 Markdown 专属小眼睛：切换「编辑模式（源码）」与「非编辑模式（渲染预览）」
                         if (isMarkdownFile) {
                             IconButton(
@@ -5455,72 +5519,7 @@ private fun MtStyleTextCodeEditorScreen(
                             )
                         }
 
-                        // 💾 保存
-                        IconButton(
-                            onClick = {
-                                val ok = GmyTextEditorSessionManager.saveSessionToDisk(context, activeSession)
-                                toastBanner = if (ok) {
-                                    "已保存 ${currentFileItem.name} (${activeSession.charsetName})"
-                                } else {
-                                    "保存失败，请检查文件权限"
-                                }
-                            }
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Save,
-                                contentDescription = "保存",
-                                tint = if (activeSession.isDirty) Color(0xFF38BDF8) else Color.White.copy(alpha = 0.70f)
-                            )
-                        }
-
-                        // ✎ 右上角铅笔：弹出 1000001547.jpg 11 项行与文本操作菜单
-                        Box {
-                            IconButton(onClick = { showPencilLineMenu = true }) {
-                                Icon(Icons.Default.Edit, contentDescription = "行与文本编辑工具", tint = Color.White)
-                            }
-                            DropdownMenu(
-                                expanded = showPencilLineMenu,
-                                onDismissRequest = { showPencilLineMenu = false },
-                                containerColor = if (isDark) Color(0xFF252830) else Color.White,
-                                modifier = Modifier.width(188.dp)
-                            ) {
-                                val itemTextColor = if (isDark) Color.White else Color(0xFF1F2328)
-                                EditorLineAction.entries
-                                    .filter { it.name in settings.enabledLineActions }
-                                    .forEach { action ->
-                                        DropdownMenuItem(
-                                            text = { Text(action.title, color = itemTextColor, fontSize = 15.sp) },
-                                            onClick = {
-                                                showPencilLineMenu = false
-                                                if (activeSession.isPinnedReadOnly && action != EditorLineAction.COPY_LINE) {
-                                                    toastBanner = "当前处于只读锁定状态，请先点击顶部图钉解锁"
-                                                    return@DropdownMenuItem
-                                                }
-                                                if (action == EditorLineAction.REPLACE_LINE) {
-                                                    showReplaceLineDialog = true
-                                                } else {
-                                                    val msg = executeEditorLineAction(
-                                                        action = action,
-                                                        session = activeSession,
-                                                        settings = settings,
-                                                        clipboard = clipboardManager
-                                                    )
-                                                    toastBanner = msg
-                                                }
-                                            }
-                                        )
-                                    }
-                                DropdownMenuItem(
-                                    text = { Text("自定义", color = itemTextColor, fontSize = 15.sp) },
-                                    onClick = {
-                                        showPencilLineMenu = false
-                                        showCustomizeLineMenuDialog = true
-                                    }
-                                )
-                            }
-                        }
-
-                        // ⋮ 右上角三点菜单（1:1 复刻 1000001550.jpg 12项菜单，其中的「设置」与左侧抽屉「设置」指向同一个完整设置界面）
+                        // ⋮ 右上角三点菜单
                         Box {
                             IconButton(onClick = { showTopMoreMenu = true }) {
                                 Icon(Icons.Default.MoreVert, contentDescription = "更多", tint = Color.White)
@@ -5653,38 +5652,7 @@ private fun MtStyleTextCodeEditorScreen(
                                         activeSession.isPinnedReadOnly = !activeSession.isPinnedReadOnly
                                     }
                                 )
-                                // 9. 流畅模式 ☐
-                                DropdownMenuItem(
-                                    text = { Text("流畅模式", color = menuTxtColor, fontSize = 15.sp) },
-                                    leadingIcon = { Icon(Icons.Default.Timeline, contentDescription = null, tint = menuTxtColor) },
-                                    trailingIcon = {
-                                        Checkbox(
-                                            checked = activeSession.smoothModeForced,
-                                            onCheckedChange = null,
-                                            colors = checkColors
-                                        )
-                                    },
-                                    onClick = {
-                                        activeSession.smoothModeForced = !activeSession.smoothModeForced
-                                    }
-                                )
-                                // 10. 代码补全 ☐
-                                DropdownMenuItem(
-                                    text = { Text("代码补全", color = menuTxtColor, fontSize = 15.sp) },
-                                    leadingIcon = { Icon(Icons.Default.Copyright, contentDescription = null, tint = menuTxtColor) },
-                                    trailingIcon = {
-                                        Checkbox(
-                                            checked = settings.codeCompletionEnabled,
-                                            onCheckedChange = null,
-                                            colors = checkColors
-                                        )
-                                    },
-                                    onClick = {
-                                        settings.codeCompletionEnabled = !settings.codeCompletionEnabled
-                                        settings.save()
-                                    }
-                                )
-                                // 11. 设置（与左侧抽屉右上角三个点中的「设置」完全一致，进入同一个设置页）
+                                // 9. 设置（与左侧抽屉右上角三个点中的「设置」完全一致，进入同一个设置页）
                                 DropdownMenuItem(
                                     text = { Text("设置", color = menuTxtColor, fontSize = 15.sp) },
                                     leadingIcon = { Icon(Icons.Default.Settings, contentDescription = null, tint = menuTxtColor) },
@@ -5693,19 +5661,16 @@ private fun MtStyleTextCodeEditorScreen(
                                         showSettingsScreen = true
                                     }
                                 )
-                                // 12. 关闭文件
+                                // 10. 关闭文件
                                 DropdownMenuItem(
                                     text = { Text("关闭文件", color = menuTxtColor, fontSize = 15.sp) },
                                     leadingIcon = { Icon(Icons.Default.Close, contentDescription = null, tint = menuTxtColor) },
                                     onClick = {
                                         showTopMoreMenu = false
-                                        if (activeSession.isDirty) {
-                                            showUnsavedExitDialog = true
-                                        } else {
-                                            GmyTextEditorSessionManager.closeSession(currentFileItem.path)
-                                            if (GmyTextEditorSessionManager.sessions.isEmpty()) {
-                                                onBack()
-                                            }
+                                        closeOrSaveBeforeExit()
+                                        GmyTextEditorSessionManager.closeSession(currentFileItem.path)
+                                        if (GmyTextEditorSessionManager.sessions.isEmpty()) {
+                                            onBack()
                                         }
                                     }
                                 )
@@ -5776,56 +5741,64 @@ private fun MtStyleTextCodeEditorScreen(
                         }
                     }
 
-                    // 2. 复刻 1000001539.jpg 次级文件名与实时行列/字数/编码栏
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(26.dp)
-                            .background(subHeaderBg)
-                            .padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        val dirtyPrefix = if (activeSession.isDirty) "* " else ""
-                        val modeTag = if (isMarkdownFile && activeSession.isMdPreviewMode) " [MD预览]" else ""
-                        Text(
-                            text = "$dirtyPrefix${currentFileItem.name}$modeTag",
-                            color = Color(0xFFD4D4D4),
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
+                    // 2. 次级文件名与实时行列/字数/编码栏（向下滚动时自动隐藏）
+                    AnimatedVisibility(visible = showSubHeaderBar) {
                         Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(26.dp)
+                                .background(subHeaderBg)
+                                .padding(horizontal = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            if (totalPages > 1) {
-                                Text(
-                                    text = "分页 ${activeSession.currentPageIndex + 1}/$totalPages",
-                                    color = Color(0xFF38BDF8),
-                                    fontSize = 11.sp
-                                )
-                            }
+                            val dirtyPrefix = if (activeSession.isDirty) "* " else ""
+                            val modeTag = if (isMarkdownFile && activeSession.isMdPreviewMode) " [MD预览]" else ""
                             Text(
-                                text = "${cursorLineAndCol.first}:${cursorLineAndCol.second} (${fullText.length})",
-                                color = Color(0xFFD4D4D4),
-                                fontSize = 12.sp
-                            )
-                            Text(
-                                text = activeSession.charsetName,
+                                text = "$dirtyPrefix${currentFileItem.name}$modeTag",
                                 color = Color(0xFFD4D4D4),
                                 fontSize = 12.sp,
-                                modifier = Modifier.clickable { showEncodingDialog = true }
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                if (totalPages > 1) {
+                                    Text(
+                                        text = "分页 ${activeSession.currentPageIndex + 1}/$totalPages",
+                                        color = Color(0xFF38BDF8),
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                Text(
+                                    text = "${cursorLineAndCol.first}:${cursorLineAndCol.second} (${fullText.length})",
+                                    color = Color(0xFFD4D4D4),
+                                    fontSize = 12.sp
+                                )
+                                Text(
+                                    text = activeSession.charsetName,
+                                    color = Color(0xFFD4D4D4),
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.clickable { showEncodingDialog = true }
+                                )
+                            }
                         }
                     }
 
-                    // 3. 搜索与替换展开工具条
+                    // 3. MT 管理器风格搜索与替换展开工具条（搜索结果: N | Cc | W | .* | 上个 | 下个 | 替换 | 全部 | 提取搜索结果）
                     AnimatedVisibility(visible = showSearchReplaceBar) {
+                        val panelBg = if (isDark) Color(0xFF21252B) else Color(0xFFF5F6F8)
+                        val panelText = if (isDark) Color(0xFFE6EDF3) else Color(0xFF1F2328)
+                        val panelSub = if (isDark) Color(0xFF8B949E) else Color(0xFF57606A)
+                        val matchCount = searchResult.matches.size
+                        val canOperateMatches = matchCount > 0 && searchResult.errorMessage == null
+
                         Surface(
-                            color = if (isDark) Color(0xFF21252B) else Color(0xFFF0F3F6),
+                            color = panelBg,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(
@@ -5834,49 +5807,199 @@ private fun MtStyleTextCodeEditorScreen(
                                     .padding(horizontal = 10.dp, vertical = 6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
+                                // 第一行：搜索结果: N (可点击弹出提取搜索结果菜单) + Cc / W / .*
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Box {
+                                        val countLabel = if (matchCount > 0 && currentMatchIndex in searchResult.matches.indices) {
+                                            "搜索结果: $matchCount (${currentMatchIndex + 1}/$matchCount)"
+                                        } else {
+                                            "搜索结果: $matchCount"
+                                        }
+                                        Text(
+                                            text = countLabel,
+                                            color = if (canOperateMatches) Color(0xFF0D9FF6) else panelSub,
+                                            fontSize = 13.sp,
+                                            fontWeight = if (canOperateMatches) FontWeight.Medium else FontWeight.Normal,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .clickable(enabled = canOperateMatches) { showExtractMenu = true }
+                                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                                        )
+
+                                        DropdownMenu(
+                                            expanded = showExtractMenu,
+                                            onDismissRequest = { showExtractMenu = false },
+                                            containerColor = if (isDark) Color(0xFF252830) else Color.White,
+                                            modifier = Modifier.width(204.dp)
+                                        ) {
+                                            val menuTxt = if (isDark) Color.White else Color(0xFF1F2328)
+                                            Text(
+                                                text = "提取搜索结果",
+                                                color = panelSub,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                                            )
+                                            HorizontalDivider(thickness = 0.5.dp)
+                                            DropdownMenuItem(
+                                                text = { Text("查看提取结果", color = menuTxt, fontSize = 15.sp) },
+                                                leadingIcon = { Icon(Icons.Default.Visibility, contentDescription = null, tint = menuTxt) },
+                                                onClick = {
+                                                    showExtractMenu = false
+                                                    extractedPreviewText = extractSearchMatchesText(
+                                                        text = fullText,
+                                                        result = searchResult,
+                                                        mode = extractMode,
+                                                        customTemplate = customExtractTemplate
+                                                    )
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("复制到剪贴板", color = menuTxt, fontSize = 15.sp) },
+                                                leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, tint = menuTxt) },
+                                                onClick = {
+                                                    showExtractMenu = false
+                                                    val extracted = extractSearchMatchesText(
+                                                        text = fullText,
+                                                        result = searchResult,
+                                                        mode = extractMode,
+                                                        customTemplate = customExtractTemplate
+                                                    )
+                                                    clipboardManager?.setPrimaryClip(ClipData.newPlainText("search_extract", extracted))
+                                                    toastBanner = "已复制 ${searchResult.matches.size} 处匹配提取结果"
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("替换当前内容", color = menuTxt, fontSize = 15.sp) },
+                                                leadingIcon = { Icon(Icons.Default.FindReplace, contentDescription = null, tint = menuTxt) },
+                                                onClick = {
+                                                    showExtractMenu = false
+                                                    if (activeSession.isPinnedReadOnly) {
+                                                        toastBanner = "当前处于只读模式，无法替换"
+                                                    } else {
+                                                        val extracted = extractSearchMatchesText(
+                                                            text = fullText,
+                                                            result = searchResult,
+                                                            mode = extractMode,
+                                                            customTemplate = customExtractTemplate
+                                                        )
+                                                        activeSession.updateTextWithUndo(
+                                                            TextFieldValue(extracted, TextRange(0))
+                                                        )
+                                                        toastBanner = "已用提取结果替换当前内容"
+                                                    }
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("新建文本编辑", color = menuTxt, fontSize = 15.sp) },
+                                                leadingIcon = { Icon(Icons.Default.EditNote, contentDescription = null, tint = menuTxt) },
+                                                onClick = {
+                                                    showExtractMenu = false
+                                                    val extracted = extractSearchMatchesText(
+                                                        text = fullText,
+                                                        result = searchResult,
+                                                        mode = extractMode,
+                                                        customTemplate = customExtractTemplate
+                                                    )
+                                                    val docsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+                                                    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.CHINA).format(Date())
+                                                    val draftFile = File(docsDir, "extract_$stamp.txt")
+                                                    val draftItem = FileItem(
+                                                        path = draftFile.absolutePath,
+                                                        name = draftFile.name,
+                                                        isDirectory = false,
+                                                        sizeBytes = extracted.length.toLong(),
+                                                        lastModified = System.currentTimeMillis(),
+                                                        extension = "txt",
+                                                        category = StorageCategory.DOCUMENT
+                                                    )
+                                                    GmyTextEditorSessionManager.pendingDraftPaths.add(draftFile.absolutePath)
+                                                    val newSession = GmyTextEditorSessionManager.getOrCreateSession(
+                                                        draftItem,
+                                                        TextEncodingDetector.DecodedTextResult(Charsets.UTF_8, "UTF-8", extracted)
+                                                    )
+                                                    newSession.isNewUnsavedDraft = true
+                                                    newSession.originalText = ""
+                                                    newSession.textFieldValue = TextFieldValue(extracted, TextRange(0))
+                                                    showSearchReplaceBar = false
+                                                    toastBanner = "已新建提取结果文档"
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("设置提取表达式", color = menuTxt, fontSize = 15.sp) },
+                                                leadingIcon = { Icon(Icons.Default.Settings, contentDescription = null, tint = menuTxt) },
+                                                onClick = {
+                                                    showExtractMenu = false
+                                                    showExtractExprDialog = true
+                                                }
+                                            )
+                                        }
+                                    }
+
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        @Composable
+                                        fun SearchOptionToggle(label: String, active: Boolean, onClick: () -> Unit) {
+                                            Surface(
+                                                color = if (active) Color(0xFF0D9FF6) else Color.Transparent,
+                                                shape = RoundedCornerShape(6.dp),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .clickable(onClick = onClick)
+                                            ) {
+                                                Text(
+                                                    text = label,
+                                                    color = if (active) Color.White else panelText,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+                                        SearchOptionToggle("Cc", searchCaseSensitive) { searchCaseSensitive = !searchCaseSensitive }
+                                        SearchOptionToggle("W", searchWholeWord) { searchWholeWord = !searchWholeWord }
+                                        SearchOptionToggle(".*", searchUseRegex) { searchUseRegex = !searchUseRegex }
+                                    }
+                                }
+
+                                // 第二行：查找输入框
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
+                                    Text("查找", color = panelSub, fontSize = 13.sp)
                                     OutlinedTextField(
                                         value = searchKeyword,
                                         onValueChange = { searchKeyword = it },
-                                        placeholder = { Text("查找内容...", fontSize = 12.sp) },
+                                        placeholder = { Text("输入查找内容...", fontSize = 12.sp) },
                                         singleLine = true,
+                                        isError = searchResult.errorMessage != null,
                                         modifier = Modifier.weight(1f)
                                     )
-                                    TextButton(
-                                        onClick = {
-                                            if (searchKeyword.isNotEmpty()) {
-                                                val startPos = (activeSession.textFieldValue.selection.end).coerceIn(0, fullText.length)
-                                                var found = fullText.indexOf(searchKeyword, startPos, ignoreCase = true)
-                                                if (found < 0 && startPos > 0) {
-                                                    found = fullText.indexOf(searchKeyword, 0, ignoreCase = true)
-                                                }
-                                                if (found >= 0) {
-                                                    activeSession.textFieldValue = activeSession.textFieldValue.copy(
-                                                        selection = TextRange(found, found + searchKeyword.length)
-                                                    )
-                                                } else {
-                                                    toastBanner = "未找到匹配项：$searchKeyword"
-                                                }
-                                            }
-                                        }
-                                    ) {
-                                        Text("下一个", color = Color(0xFF0D9FF6), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                    }
-                                    IconButton(onClick = { showSearchReplaceBar = false }, modifier = Modifier.size(28.dp)) {
-                                        Icon(Icons.Default.Close, contentDescription = "关闭搜索", modifier = Modifier.size(18.dp))
-                                    }
+                                }
+                                if (searchResult.errorMessage != null) {
+                                    Text(
+                                        text = "正则语法错误: ${searchResult.errorMessage}",
+                                        color = Color(0xFFEF4444),
+                                        fontSize = 11.sp
+                                    )
                                 }
 
-                                if (!activeSession.isPinnedReadOnly && !activeSession.isMdPreviewMode) {
+                                // 第三行：替换输入框（按需展开）
+                                if (showReplaceRow && !activeSession.isPinnedReadOnly && !activeSession.isMdPreviewMode) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
+                                        Text("替换", color = panelSub, fontSize = 13.sp)
                                         OutlinedTextField(
                                             value = replaceKeyword,
                                             onValueChange = { replaceKeyword = it },
@@ -5884,36 +6007,112 @@ private fun MtStyleTextCodeEditorScreen(
                                             singleLine = true,
                                             modifier = Modifier.weight(1f)
                                         )
-                                        TextButton(
-                                            onClick = {
-                                                if (searchKeyword.isNotEmpty()) {
-                                                    val newTxt = fullText.replaceFirst(searchKeyword, replaceKeyword, ignoreCase = true)
-                                                    if (newTxt != fullText) {
-                                                        activeSession.updateTextWithUndo(
-                                                            TextFieldValue(newTxt, TextRange(cursorOffset.coerceIn(0, newTxt.length)))
-                                                        )
-                                                        toastBanner = "已替换首处匹配"
-                                                    }
+                                    }
+                                }
+
+                                // 第四行：上个 | 下个 | 替换 | 全部 | ×
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    TextButton(
+                                        enabled = canOperateMatches,
+                                        onClick = {
+                                            val count = searchResult.matches.size
+                                            if (count > 0) {
+                                                val prevIdx = if (currentMatchIndex <= 0) count - 1 else currentMatchIndex - 1
+                                                currentMatchIndex = prevIdx
+                                                val r = searchResult.matches[prevIdx]
+                                                activeSession.textFieldValue = activeSession.textFieldValue.copy(
+                                                    selection = TextRange(r.first, r.last + 1)
+                                                )
+                                            }
+                                        }
+                                    ) {
+                                        Text("上个", color = if (canOperateMatches) Color(0xFF0D9FF6) else panelSub, fontSize = 13.sp)
+                                    }
+
+                                    TextButton(
+                                        enabled = canOperateMatches,
+                                        onClick = {
+                                            val count = searchResult.matches.size
+                                            if (count > 0) {
+                                                val nextIdx = if (currentMatchIndex < 0 || currentMatchIndex >= count - 1) 0 else currentMatchIndex + 1
+                                                currentMatchIndex = nextIdx
+                                                val r = searchResult.matches[nextIdx]
+                                                activeSession.textFieldValue = activeSession.textFieldValue.copy(
+                                                    selection = TextRange(r.first, r.last + 1)
+                                                )
+                                            }
+                                        }
+                                    ) {
+                                        Text("下个", color = if (canOperateMatches) Color(0xFF0D9FF6) else panelSub, fontSize = 13.sp)
+                                    }
+
+                                    TextButton(
+                                        enabled = !activeSession.isPinnedReadOnly && !activeSession.isMdPreviewMode,
+                                        onClick = {
+                                            if (!showReplaceRow) {
+                                                showReplaceRow = true
+                                            } else if (canOperateMatches) {
+                                                val idx = currentMatchIndex.coerceIn(0, searchResult.matches.lastIndex)
+                                                val r = searchResult.matches[idx]
+                                                val replacement = if (searchUseRegex && searchResult.regex != null) {
+                                                    runCatching {
+                                                        searchResult.regex.replace(fullText.substring(r.first, r.last + 1), replaceKeyword)
+                                                    }.getOrDefault(replaceKeyword)
+                                                } else {
+                                                    replaceKeyword
+                                                }
+                                                val newTxt = buildString(fullText.length) {
+                                                    append(fullText, 0, r.first)
+                                                    append(replacement)
+                                                    append(fullText, r.last + 1, fullText.length)
+                                                }
+                                                val newCaret = (r.first + replacement.length).coerceIn(0, newTxt.length)
+                                                activeSession.updateTextWithUndo(
+                                                    TextFieldValue(newTxt, TextRange(newCaret))
+                                                )
+                                                toastBanner = "已替换当前匹配项"
+                                            }
+                                        }
+                                    ) {
+                                        Text(
+                                            "替换",
+                                            color = if (!activeSession.isPinnedReadOnly && !activeSession.isMdPreviewMode) Color(0xFF0D9FF6) else panelSub,
+                                            fontSize = 13.sp
+                                        )
+                                    }
+
+                                    TextButton(
+                                        enabled = canOperateMatches && !activeSession.isPinnedReadOnly && !activeSession.isMdPreviewMode,
+                                        onClick = {
+                                            val rx = searchResult.regex
+                                            if (rx != null) {
+                                                val newTxt = if (searchUseRegex) {
+                                                    runCatching { rx.replace(fullText, replaceKeyword) }.getOrDefault(fullText)
+                                                } else {
+                                                    rx.replace(fullText) { replaceKeyword }
+                                                }
+                                                if (newTxt != fullText) {
+                                                    activeSession.updateTextWithUndo(
+                                                        TextFieldValue(newTxt, TextRange(cursorOffset.coerceIn(0, newTxt.length)))
+                                                    )
+                                                    toastBanner = "已全部替换 ${searchResult.matches.size} 处"
                                                 }
                                             }
-                                        ) {
-                                            Text("替换", color = Color(0xFF0D9FF6), fontSize = 12.sp)
                                         }
-                                        TextButton(
-                                            onClick = {
-                                                if (searchKeyword.isNotEmpty()) {
-                                                    val newTxt = fullText.replace(searchKeyword, replaceKeyword, ignoreCase = true)
-                                                    if (newTxt != fullText) {
-                                                        activeSession.updateTextWithUndo(
-                                                            TextFieldValue(newTxt, TextRange(cursorOffset.coerceIn(0, newTxt.length)))
-                                                        )
-                                                        toastBanner = "已全部替换"
-                                                    }
-                                                }
-                                            }
-                                        ) {
-                                            Text("全替", color = Color(0xFF0D9FF6), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                        }
+                                    ) {
+                                        Text(
+                                            "全部",
+                                            color = if (canOperateMatches && !activeSession.isPinnedReadOnly && !activeSession.isMdPreviewMode) Color(0xFF0D9FF6) else panelSub,
+                                            fontSize = 13.sp
+                                        )
+                                    }
+
+                                    IconButton(onClick = { showSearchReplaceBar = false }, modifier = Modifier.size(30.dp)) {
+                                        Icon(Icons.Default.Close, contentDescription = "关闭搜索", modifier = Modifier.size(18.dp), tint = panelSub)
                                     }
                                 }
                             }
@@ -5982,7 +6181,8 @@ private fun MtStyleTextCodeEditorScreen(
                         onCopyCodeBlock = { codeSnippet ->
                             clipboardManager?.setPrimaryClip(ClipData.newPlainText("code", codeSnippet))
                             toastBanner = "已复制代码块内容（不含行号）"
-                        }
+                        },
+                        onSubHeaderVisibilityChange = { visible -> showSubHeaderBar = visible }
                     )
                 } else if (useNativeFullDocEditor) {
                     // ================================================================
@@ -5995,7 +6195,9 @@ private fun MtStyleTextCodeEditorScreen(
                         isDark = isDark,
                         fontSizeSp = liveFontSizeSp,
                         settings = settings,
-                        searchQuery = searchKeyword
+                        searchMatches = searchResult.matches,
+                        activeMatchIndex = currentMatchIndex,
+                        onSubHeaderVisibilityChange = { visible -> showSubHeaderBar = visible }
                     )
                 } else if (useVirtualizedLazyEditor) {
                     // ================================================================
@@ -6010,10 +6212,12 @@ private fun MtStyleTextCodeEditorScreen(
                         fontFamily = editorFontFamily,
                         settings = settings,
                         searchQuery = searchKeyword,
+                        searchRegex = searchResult.regex,
                         editorBgColor = editorBgColor,
                         editorTextColor = editorTextColor,
                         gutterBgColor = gutterBgColor,
-                        gutterTextColor = gutterTextColor
+                        gutterTextColor = gutterTextColor,
+                        onSubHeaderVisibilityChange = { visible -> showSubHeaderBar = visible }
                     )
                 } else {
                     // ================================================================
@@ -7070,6 +7274,78 @@ private fun MtStyleTextCodeEditorScreen(
         )
     }
 
+    if (showExtractExprDialog) {
+        AlertDialog(
+            onDismissRequest = { showExtractExprDialog = false },
+            title = { Text("设置提取表达式", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        "LINE" to "提取匹配整行（默认）",
+                        "MATCH" to "仅提取匹配关键词",
+                        "CUSTOM" to "自定义提取模板（如 \$0、\$1）"
+                    ).forEach { (modeKey, modeLabel) ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { extractMode = modeKey }
+                                .padding(vertical = 6.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = extractMode == modeKey,
+                                onClick = { extractMode = modeKey }
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(modeLabel, fontSize = 14.sp)
+                        }
+                    }
+                    if (extractMode == "CUSTOM") {
+                        OutlinedTextField(
+                            value = customExtractTemplate,
+                            onValueChange = { customExtractTemplate = it },
+                            label = { Text("提取表达式模板") },
+                            placeholder = { Text("\$0") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { showExtractExprDialog = false },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0D9FF6))
+                ) {
+                    Text("确定", color = Color.White)
+                }
+            }
+        )
+    }
+
+    extractedPreviewText?.let { previewTxt ->
+        ExtractedSearchResultScreen(
+            extractedText = previewTxt,
+            isDark = isDark,
+            fontSizeSp = liveFontSizeSp,
+            onBack = { extractedPreviewText = null },
+            onCopyAll = {
+                clipboardManager?.setPrimaryClip(ClipData.newPlainText("search_extract", previewTxt))
+                toastBanner = "已复制提取结果到剪贴板"
+            },
+            onSaveAsNewFile = {
+                val docsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+                    .apply { mkdirs() }
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.CHINA).format(Date())
+                val outFile = File(docsDir, "extract_$stamp.txt")
+                runCatching { outFile.writeText(previewTxt, Charsets.UTF_8) }
+                    .onSuccess { toastBanner = "已保存到 ${outFile.name}" }
+                    .onFailure { toastBanner = "保存失败: ${it.message}" }
+            }
+        )
+    }
+
     if (showUnsavedExitDialog) {
         AlertDialog(
             onDismissRequest = { showUnsavedExitDialog = false },
@@ -8057,6 +8333,190 @@ private fun SingleChoiceSettingDialog(
 // ============================================================================
 // Markdown 富文本渲染器（点击顶部 👁 小眼睛切换至「非编辑模式」时展示）
 // ============================================================================
+private data class EditorSearchResult(
+    val matches: List<IntRange>,
+    val regex: Regex?,
+    val errorMessage: String? = null
+)
+
+private fun computeEditorSearchMatches(
+    text: String,
+    query: String,
+    caseSensitive: Boolean,
+    wholeWord: Boolean,
+    useRegex: Boolean
+): EditorSearchResult {
+    if (query.isEmpty() || text.isEmpty()) {
+        return EditorSearchResult(emptyList(), null, null)
+    }
+    val rawPattern = if (useRegex) query else Regex.escape(query)
+    val finalPattern = if (wholeWord) "(?<![\\w])(?:$rawPattern)(?![\\w])" else rawPattern
+    val options = if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)
+    val regex = try {
+        Regex(finalPattern, options)
+    } catch (e: PatternSyntaxException) {
+        return EditorSearchResult(emptyList(), null, e.description ?: e.message ?: "语法错误")
+    }
+
+    val matches = ArrayList<IntRange>(64)
+    val seq = regex.findAll(text)
+    for (m in seq) {
+        if (!m.range.isEmpty()) {
+            matches.add(m.range)
+            if (matches.size >= 5000) break
+        }
+    }
+    return EditorSearchResult(matches, regex, null)
+}
+
+private fun extractSearchMatchesText(
+    text: String,
+    result: EditorSearchResult,
+    mode: String,
+    customTemplate: String
+): String {
+    if (result.matches.isEmpty()) return ""
+    return when (mode) {
+        "MATCH" -> result.matches.joinToString("\n") { r ->
+            text.substring(r.first, (r.last + 1).coerceAtMost(text.length))
+        }
+        "CUSTOM" -> {
+            val rx = result.regex
+            val tpl = customTemplate.ifEmpty { "$0" }
+            result.matches.joinToString("\n") { r ->
+                val sub = text.substring(r.first, (r.last + 1).coerceAtMost(text.length))
+                if (rx != null) runCatching { rx.replace(sub, tpl) }.getOrDefault(sub) else sub
+            }
+        }
+        else -> {
+            val seenLines = LinkedHashSet<Int>()
+            val outLines = ArrayList<String>()
+            for (r in result.matches) {
+                val pos = r.first.coerceIn(0, text.length)
+                val lineStart = text.lastIndexOf('\n', (pos - 1).coerceAtLeast(0)).let {
+                    if (pos == 0 || it < 0) 0 else it + 1
+                }
+                if (seenLines.add(lineStart)) {
+                    val lineEnd = text.indexOf('\n', pos).let { if (it < 0) text.length else it }
+                    outLines.add(text.substring(lineStart, lineEnd))
+                }
+            }
+            outLines.joinToString("\n")
+        }
+    }
+}
+
+@Composable
+private fun ExtractedSearchResultScreen(
+    extractedText: String,
+    isDark: Boolean,
+    fontSizeSp: Float,
+    onBack: () -> Unit,
+    onCopyAll: () -> Unit,
+    onSaveAsNewFile: () -> Unit
+) {
+    BackHandler(onBack = onBack)
+    var showMenu by remember { mutableStateOf(false) }
+    val lines = remember(extractedText) { extractedText.split('\n') }
+    val bgColor = if (isDark) Color(0xFF16181D) else Color.White
+    val textColor = if (isDark) Color(0xFFE6EDF3) else Color(0xFF1F2328)
+    val gutterColor = if (isDark) Color(0xFF6E7681) else Color(0xFF9EA7B3)
+
+    Surface(
+        color = bgColor,
+        modifier = Modifier.fillMaxSize().zIndex(50f)
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF2B2B2B))
+                    .statusBarsPadding()
+                    .height(52.dp)
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = Color.White)
+                }
+                Text(
+                    text = "提取搜索结果",
+                    color = Color.White,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onCopyAll) {
+                    Icon(Icons.Default.IosShare, contentDescription = "复制全部", tint = Color.White)
+                }
+                Box {
+                    IconButton(onClick = { showMenu = true }) {
+                        Icon(Icons.Default.MoreVert, contentDescription = "更多", tint = Color.White)
+                    }
+                    DropdownMenu(
+                        expanded = showMenu,
+                        onDismissRequest = { showMenu = false },
+                        containerColor = if (isDark) Color(0xFF252830) else Color.White
+                    ) {
+                        val menuTxt = if (isDark) Color.White else Color(0xFF1F2328)
+                        DropdownMenuItem(
+                            text = { Text("复制全部", color = menuTxt) },
+                            onClick = {
+                                showMenu = false
+                                onCopyAll()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("另存为新文档", color = menuTxt) },
+                            onClick = {
+                                showMenu = false
+                                onSaveAsNewFile()
+                            }
+                        )
+                    }
+                }
+            }
+
+            SelectionContainer {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .navigationBarsPadding()
+                ) {
+                    itemsIndexed(lines) { idx, line ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            DisableSelection {
+                                Text(
+                                    text = "${idx + 1}",
+                                    color = gutterColor,
+                                    fontSize = (fontSizeSp * 0.80f).sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier
+                                        .widthIn(min = 32.dp)
+                                        .padding(horizontal = 6.dp)
+                                )
+                            }
+                            Text(
+                                text = line.ifEmpty { " " },
+                                color = textColor,
+                                fontSize = fontSizeSp.sp,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 10.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
 // 120fps 原生硬件加速全文编辑器：行号由 Canvas 左侧绘制（不可选中、不混入复制结果）
 // 支持长按原生「全选」直接选中全文所有行、丝滑惯性滑动、搜索高亮与即时编辑保存
@@ -8066,6 +8526,7 @@ private class LineNumberedFastEditText(context: Context) : EditText(context) {
     var gutterBgColorInt: Int = 0xFF161B22.toInt()
     var gutterTextColorInt: Int = 0xFF6E7681.toInt()
     var gutterDividerColorInt: Int = 0xFF2D333B.toInt()
+    var onScrollDirectionChanged: ((showSubHeader: Boolean) -> Unit)? = null
     private val gutterBgPaint = AndroidPaint()
     private val gutterDividerPaint = AndroidPaint()
     private val gutterTextPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
@@ -8073,23 +8534,34 @@ private class LineNumberedFastEditText(context: Context) : EditText(context) {
         textAlign = AndroidPaint.Align.RIGHT
     }
 
+    override fun onScrollChanged(horiz: Int, vert: Int, oldHoriz: Int, oldVert: Int) {
+        super.onScrollChanged(horiz, vert, oldHoriz, oldVert)
+        if (vert <= 8) {
+            onScrollDirectionChanged?.invoke(true)
+        } else if (vert - oldVert > 12) {
+            onScrollDirectionChanged?.invoke(false)
+        } else if (oldVert - vert > 12) {
+            onScrollDirectionChanged?.invoke(true)
+        }
+    }
+
     fun refreshGutterPadding() {
         val density = resources.displayMetrics.density
         if (!showLineNumbers) {
-            setPadding((12 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (64 * density).toInt())
+            setPadding((10 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (64 * density).toInt())
             return
         }
-        val linesCount = (lineCount.coerceAtLeast(1)).coerceAtLeast(100)
-        val digits = linesCount.toString().length.coerceAtLeast(3)
-        gutterTextPaint.textSize = textSize * 0.86f
-        val gutterPx = (gutterTextPaint.measureText("9".repeat(digits)) + 18 * density).toInt()
-        setPadding(gutterPx + (8 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (64 * density).toInt())
+        val logicalLines = ((text?.count { it == '\n' } ?: 0) + 1).coerceAtLeast(1)
+        val digits = logicalLines.toString().length.coerceAtLeast(2)
+        gutterTextPaint.textSize = textSize * 0.76f
+        val gutterPx = (gutterTextPaint.measureText("9".repeat(digits)) + 8 * density).toInt()
+        setPadding(gutterPx + (4 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (64 * density).toInt())
     }
 
     override fun onDraw(canvas: android.graphics.Canvas) {
         if (showLineNumbers) {
             val density = resources.displayMetrics.density
-            val gutterRight = (paddingLeft - (6 * density)).coerceAtLeast(0f)
+            val gutterRight = (paddingLeft - (3 * density)).coerceAtLeast(0f)
             val scrollXPos = scrollX.toFloat()
             val scrollYPos = scrollY.toFloat()
             gutterBgPaint.color = gutterBgColorInt
@@ -8100,7 +8572,7 @@ private class LineNumberedFastEditText(context: Context) : EditText(context) {
             val textLayout = layout
             if (textLayout != null) {
                 gutterTextPaint.color = gutterTextColorInt
-                gutterTextPaint.textSize = textSize * 0.86f
+                gutterTextPaint.textSize = textSize * 0.76f
                 val topVisibleY = scrollY - totalPaddingTop
                 val bottomVisibleY = scrollY + height - totalPaddingTop
                 val firstLine = textLayout.getLineForVertical(topVisibleY.coerceAtLeast(0))
@@ -8111,7 +8583,7 @@ private class LineNumberedFastEditText(context: Context) : EditText(context) {
                 for (i in 0 until startOffset.coerceAtMost(textCharSeq.length)) {
                     if (textCharSeq[i] == '\n') logicalLine++
                 }
-                val drawX = scrollXPos + gutterRight - (6 * density)
+                val drawX = scrollXPos + gutterRight - (3 * density)
                 for (lineIdx in firstLine..lastLine) {
                     val lineStart = textLayout.getLineStart(lineIdx)
                     val isLogicalStart = (lineIdx == 0) || (lineStart > 0 && lineStart <= textCharSeq.length && textCharSeq[lineStart - 1] == '\n')
@@ -8134,7 +8606,9 @@ private fun NativeFastTextEditorView(
     isDark: Boolean,
     fontSizeSp: Float,
     settings: MtEditorSettingsState,
-    searchQuery: String
+    searchMatches: List<IntRange>,
+    activeMatchIndex: Int,
+    onSubHeaderVisibilityChange: (Boolean) -> Unit
 ) {
     val bgInt = if (isDark) 0xFF0D1117.toInt() else 0xFFFFFFFF.toInt()
     val textInt = if (isDark) 0xFFE6EDF3.toInt() else 0xFF1F2328.toInt()
@@ -8143,6 +8617,7 @@ private fun NativeFastTextEditorView(
     val dividerInt = if (isDark) 0xFF2D333B.toInt() else 0xFFE2E5EC.toInt()
 
     var suppressWatcher by remember { mutableStateOf(false) }
+    var lastAppliedMatchKey by remember { mutableStateOf<Pair<Int, Int>?>(null) }
 
     AndroidView(
         modifier = Modifier.fillMaxSize(),
@@ -8169,6 +8644,7 @@ private fun NativeFastTextEditorView(
                 gutterBgColorInt = gutterBgInt
                 gutterTextColorInt = gutterTextInt
                 gutterDividerColorInt = dividerInt
+                onScrollDirectionChanged = onSubHeaderVisibilityChange
                 suppressWatcher = true
                 setText(fullText)
                 refreshGutterPadding()
@@ -8201,6 +8677,7 @@ private fun NativeFastTextEditorView(
             editText.gutterTextColorInt = gutterTextInt
             editText.gutterDividerColorInt = dividerInt
             editText.showLineNumbers = settings.showLineNumbers
+            editText.onScrollDirectionChanged = onSubHeaderVisibilityChange
             editText.setHorizontallyScrolling(!settings.softWrapEnabled)
             editText.isFocusable = !session.isPinnedReadOnly
             editText.isFocusableInTouchMode = !session.isPinnedReadOnly
@@ -8215,27 +8692,42 @@ private fun NativeFastTextEditorView(
                 runCatching { editText.setSelection(prevSel) }
                 suppressWatcher = false
             }
-            // 搜索关键词高亮（零重组更新 BackgroundColorSpan）
+            // 搜索关键词高亮（区分普通匹配与当前聚焦匹配）
             val editable = editText.text
             if (editable != null) {
                 editable.getSpans(0, editable.length, BackgroundColorSpan::class.java).forEach {
                     editable.removeSpan(it)
                 }
-                if (searchQuery.isNotBlank()) {
-                    val str = editable.toString()
-                    var idx = str.indexOf(searchQuery, 0, ignoreCase = true)
-                    var hits = 0
-                    while (idx >= 0 && hits < 300) {
+                val limit = minOf(searchMatches.size, 500)
+                for (i in 0 until limit) {
+                    val r = searchMatches[i]
+                    val start = r.first.coerceIn(0, editable.length)
+                    val end = (r.last + 1).coerceIn(start, editable.length)
+                    if (end > start) {
+                        val color = if (i == activeMatchIndex) 0xCCF59E0B.toInt() else 0x88FFEB3B.toInt()
                         editable.setSpan(
-                            BackgroundColorSpan(0x99F59E0B.toInt()),
-                            idx,
-                            (idx + searchQuery.length).coerceAtMost(editable.length),
+                            BackgroundColorSpan(color),
+                            start,
+                            end,
                             Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
                         )
-                        idx = str.indexOf(searchQuery, idx + searchQuery.length, ignoreCase = true)
-                        hits++
                     }
                 }
+            }
+            val matchKey = if (activeMatchIndex in searchMatches.indices) {
+                activeMatchIndex to searchMatches.size
+            } else null
+            if (matchKey != null && matchKey != lastAppliedMatchKey) {
+                lastAppliedMatchKey = matchKey
+                val targetRange = searchMatches[activeMatchIndex]
+                val s = targetRange.first.coerceIn(0, editText.length())
+                val e = (targetRange.last + 1).coerceIn(s, editText.length())
+                runCatching {
+                    editText.setSelection(s, e)
+                    editText.bringPointIntoView(s)
+                }
+            } else if (matchKey == null) {
+                lastAppliedMatchKey = null
             }
             editText.refreshGutterPadding()
             editText.invalidate()
@@ -8253,10 +8745,12 @@ private fun VirtualizedLazyCodeEditorBody(
     fontFamily: FontFamily,
     settings: MtEditorSettingsState,
     searchQuery: String,
+    searchRegex: Regex?,
     editorBgColor: Color,
     editorTextColor: Color,
     gutterBgColor: Color,
-    gutterTextColor: Color
+    gutterTextColor: Color,
+    onSubHeaderVisibilityChange: (Boolean) -> Unit
 ) {
     // 异步在后台线程切分行，杜绝主线程同步 split 大字符串造成首帧卡顿
     var lines by remember(session.fileItem.path) {
@@ -8275,10 +8769,28 @@ private fun VirtualizedLazyCodeEditorBody(
     val lazyListState = rememberLazyListState()
     val hScroll = rememberScrollState()
 
+    var prevFirstIdx by remember { mutableIntStateOf(0) }
+    var prevScrollOffset by remember { mutableIntStateOf(0) }
+    LaunchedEffect(lazyListState) {
+        snapshotFlow {
+            lazyListState.firstVisibleItemIndex to lazyListState.firstVisibleItemScrollOffset
+        }.collect { (idx, offset) ->
+            if (idx == 0 && offset <= 12) {
+                onSubHeaderVisibilityChange(true)
+            } else if (idx > prevFirstIdx || (idx == prevFirstIdx && offset - prevScrollOffset > 18)) {
+                onSubHeaderVisibilityChange(false)
+            } else if (idx < prevFirstIdx || (idx == prevFirstIdx && prevScrollOffset - offset > 18)) {
+                onSubHeaderVisibilityChange(true)
+            }
+            prevFirstIdx = idx
+            prevScrollOffset = offset
+        }
+    }
+
     val lineCount = lines.size.coerceAtLeast(1)
-    val digits = remember(lineCount) { max(3, lineCount.toString().length) }
+    val digits = remember(lineCount) { max(2, lineCount.toString().length) }
     val gutterWidthDp = remember(digits, fontSizeSp) {
-        ((digits * (fontSizeSp * 0.62f)) + 16f).dp
+        ((digits * (fontSizeSp * 0.50f)) + 8f).dp
     }
     val lineHeightSp = (fontSizeSp * 1.42f * settings.lineSpacingMultiplier).sp
 
@@ -8323,13 +8835,13 @@ private fun VirtualizedLazyCodeEditorBody(
                         modifier = Modifier
                             .width(gutterWidthDp)
                             .background(gutterBgColor)
-                            .padding(end = 6.dp, top = 2.dp, bottom = 2.dp),
+                            .padding(end = 3.dp, top = 2.dp, bottom = 2.dp),
                         contentAlignment = Alignment.TopEnd
                     ) {
                         Text(
                             text = (idx + 1).toString(),
                             color = if (isEditingThisLine) Color(0xFF0D9FF6) else gutterTextColor,
-                            fontSize = fontSizeSp.sp,
+                            fontSize = (fontSizeSp * 0.80f).sp,
                             lineHeight = lineHeightSp,
                             fontFamily = FontFamily.Monospace
                         )
@@ -8374,14 +8886,16 @@ private fun VirtualizedLazyCodeEditorBody(
                             ext,
                             isDark,
                             settings.syntaxHighlightEnabled,
-                            searchQuery
+                            searchQuery,
+                            searchRegex
                         ) {
                             computeSingleLineFastHighlight(
                                 line = rawLine,
                                 ext = ext,
                                 isDark = isDark,
                                 syntaxEnabled = settings.syntaxHighlightEnabled && ext !in settings.disabledSyntaxExts,
-                                searchQuery = searchQuery
+                                searchQuery = searchQuery,
+                                searchRegex = searchRegex
                             )
                         }
                         Text(
@@ -8404,7 +8918,8 @@ private fun computeSingleLineFastHighlight(
     ext: String,
     isDark: Boolean,
     syntaxEnabled: Boolean,
-    searchQuery: String
+    searchQuery: String,
+    searchRegex: Regex? = null
 ): AnnotatedString {
     if (line.isEmpty()) return AnnotatedString(" ")
     if (!syntaxEnabled && searchQuery.isBlank()) return AnnotatedString(line)
@@ -8428,7 +8943,17 @@ private fun computeSingleLineFastHighlight(
                 addStyle(SpanStyle(color = commentColor, fontStyle = FontStyle.Italic), 0, line.length)
             }
         }
-        if (searchQuery.isNotBlank()) {
+        if (searchRegex != null) {
+            for (m in searchRegex.findAll(line)) {
+                if (!m.range.isEmpty()) {
+                    addStyle(
+                        SpanStyle(background = Color(0xFFFFD54F), color = Color.Black, fontWeight = FontWeight.Bold),
+                        m.range.first,
+                        (m.range.last + 1).coerceAtMost(line.length)
+                    )
+                }
+            }
+        } else if (searchQuery.isNotBlank()) {
             val lowerLine = line.lowercase()
             val lowerQ = searchQuery.lowercase()
             var start = 0
@@ -8451,7 +8976,8 @@ private fun MarkdownRichPreviewBody(
     markdown: String,
     isDark: Boolean,
     fontSizeSp: Int,
-    onCopyCodeBlock: (String) -> Unit
+    onCopyCodeBlock: (String) -> Unit,
+    onSubHeaderVisibilityChange: (Boolean) -> Unit = {}
 ) {
     val textColor = if (isDark) Color(0xFFE6EDF3) else Color(0xFF1F2328)
     val subTextColor = if (isDark) Color(0xFF8B949E) else Color(0xFF57606A)
@@ -8473,8 +8999,28 @@ private fun MarkdownRichPreviewBody(
         }
     }
 
+    val mdListState = rememberLazyListState()
+    var prevMdIdx by remember { mutableIntStateOf(0) }
+    var prevMdOffset by remember { mutableIntStateOf(0) }
+    LaunchedEffect(mdListState) {
+        snapshotFlow {
+            mdListState.firstVisibleItemIndex to mdListState.firstVisibleItemScrollOffset
+        }.collect { (idx, offset) ->
+            if (idx == 0 && offset <= 12) {
+                onSubHeaderVisibilityChange(true)
+            } else if (idx > prevMdIdx || (idx == prevMdIdx && offset - prevMdOffset > 18)) {
+                onSubHeaderVisibilityChange(false)
+            } else if (idx < prevMdIdx || (idx == prevMdIdx && prevMdOffset - offset > 18)) {
+                onSubHeaderVisibilityChange(true)
+            }
+            prevMdIdx = idx
+            prevMdOffset = offset
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
+            state = mdListState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
@@ -10153,5 +10699,119 @@ private fun WordSheetMenuRow(
     ) {
         Icon(icon, contentDescription = title, tint = GmyColors.TextPrimary, modifier = Modifier.size(20.dp))
         Text(title, color = GmyColors.TextPrimary, fontSize = 14.sp)
+    }
+}
+
+data class DocumentContentHit(
+    val file: FileItem,
+    val locationLabel: String,
+    val snippet: String
+)
+
+private fun buildSearchHitSnippet(text: String, query: String): String? {
+    val idx = text.indexOf(query, ignoreCase = true)
+    if (idx < 0) return null
+    val start = (idx - 22).coerceAtLeast(0)
+    val end = (idx + query.length + 46).coerceAtMost(text.length)
+    val raw = text.substring(start, end)
+        .replace('\n', ' ')
+        .replace('\r', ' ')
+        .replace(Regex("\\s+"), " ")
+        .trim()
+    val prefix = if (start > 0) "…" else ""
+    val suffix = if (end < text.length) "…" else ""
+    return "$prefix$raw$suffix"
+}
+
+/**
+ * 轻量级离线文档内容检索函数（仅在用户主动开启「搜文档内文字」时按需调用，带大小与页数上限保护，优先命中内存缓存）。
+ */
+fun searchDocumentFileContent(item: FileItem, query: String): DocumentContentHit? {
+    val cleanQuery = query.trim()
+    if (cleanQuery.isEmpty() || item.isDirectory) return null
+    val file = File(item.path)
+    if (!file.exists() || !file.isFile || file.length() <= 0L) return null
+    val ext = item.extension.lowercase()
+    val mod = file.lastModified()
+
+    when (ext) {
+        "txt", "md", "log", "json", "xml", "html", "htm" -> {
+            if (file.length() > 6L * 1024L * 1024L) return null
+            val content = runCatching { TextEncodingDetector.readTextAutoCharset(file).content }.getOrNull().orEmpty()
+            val snippet = buildSearchHitSnippet(content, cleanQuery) ?: return null
+            return DocumentContentHit(file = item, locationLabel = "正文内容", snippet = snippet)
+        }
+        "docx", "doc" -> {
+            if (file.length() > 20L * 1024L * 1024L) return null
+            val cached = GmyDocumentFastCache.wordPagesCache[item.path]?.takeIf { it.first == mod }?.second
+            val pages = cached ?: parseWordPagesOffline(file).also {
+                GmyDocumentFastCache.wordPagesCache[item.path] = mod to it
+            }
+            pages.forEachIndexed { pageIdx, pageText ->
+                val snippet = buildSearchHitSnippet(pageText, cleanQuery)
+                if (snippet != null) {
+                    return DocumentContentHit(file = item, locationLabel = "第 ${pageIdx + 1} 页", snippet = snippet)
+                }
+            }
+            return null
+        }
+        "xlsx", "xls", "csv" -> {
+            if (file.length() > 16L * 1024L * 1024L) return null
+            val cached = GmyDocumentFastCache.excelSheetsCache[item.path]?.takeIf { it.first == mod }?.second
+            val sheets = cached ?: parseExcelOrCsvOffline(file).also {
+                GmyDocumentFastCache.excelSheetsCache[item.path] = mod to it
+            }
+            sheets.forEach { sheet ->
+                for (row in sheet.rows) {
+                    val rowText = row.joinToString(" ").trim()
+                    val snippet = buildSearchHitSnippet(rowText, cleanQuery)
+                    if (snippet != null) {
+                        return DocumentContentHit(file = item, locationLabel = sheet.sheetName, snippet = snippet)
+                    }
+                }
+            }
+            return null
+        }
+        "pptx", "ppt" -> {
+            if (file.length() > 20L * 1024L * 1024L) return null
+            val cached = GmyDocumentFastCache.pptSlidesCache[item.path]?.takeIf { it.first == mod }?.second
+            val slides = cached ?: parsePptxSlidesOffline(file).also {
+                GmyDocumentFastCache.pptSlidesCache[item.path] = mod to it
+            }
+            slides.forEach { slide ->
+                val combined = buildString {
+                    append(slide.title)
+                    if (slide.bullets.isNotEmpty()) {
+                        append(' ')
+                        append(slide.bullets.joinToString(" "))
+                    }
+                }
+                val snippet = buildSearchHitSnippet(combined, cleanQuery)
+                if (snippet != null) {
+                    return DocumentContentHit(file = item, locationLabel = "幻灯片 ${slide.slideNumber}", snippet = snippet)
+                }
+            }
+            return null
+        }
+        "pdf" -> {
+            if (file.length() > 25L * 1024L * 1024L) return null
+            val cachedPages = GmyDocumentFastCache.pdfPageTextsCache[item.path]?.takeIf { it.first == mod }?.second
+            val pages = cachedPages ?: run {
+                val count = GmyDocumentFastCache.pdfPageCountCache[item.path]?.takeIf { it.first == mod }?.second
+                    ?: queryPdfPageCountOffline(file).also {
+                        if (it > 0) GmyDocumentFastCache.pdfPageCountCache[item.path] = mod to it
+                    }
+                if (count <= 0) emptyList()
+                else extractPdfPageTextsOffline(file, count.coerceAtMost(80))
+            }
+            pages.forEachIndexed { pageIdx, pageText ->
+                val snippet = buildSearchHitSnippet(pageText, cleanQuery)
+                if (snippet != null) {
+                    return DocumentContentHit(file = item, locationLabel = "第 ${pageIdx + 1} 页", snippet = snippet)
+                }
+            }
+            return null
+        }
+        else -> return null
     }
 }

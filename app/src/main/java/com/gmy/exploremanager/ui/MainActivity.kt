@@ -72,6 +72,8 @@ import com.gmy.exploremanager.feature.music.GmyFloatingMiniMusicBar
 import com.gmy.exploremanager.feature.music.GmyFloatingMusicWindowBubble
 import com.gmy.exploremanager.feature.music.GmyMusicController
 import com.gmy.exploremanager.feature.music.GmySongItem
+import com.gmy.exploremanager.feature.vault.AppPrivacyDownloadWatcher
+import com.gmy.exploremanager.feature.vault.AppPrivacyVaultEngine
 import com.gmy.exploremanager.feature.vault.SafeVaultScreen
 import com.gmy.exploremanager.ui.theme.GmyAppSettings
 import com.gmy.exploremanager.ui.theme.GmyColors
@@ -141,6 +143,7 @@ class MainActivity : ComponentActivity() {
         window.setBackgroundDrawable(ColorDrawable(if (isNightNow) AndroidColor.BLACK else AndroidColor.parseColor("#F7F8FA")))
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        AppPrivacyDownloadWatcher.start(applicationContext)
 
         handleIncomingShareIntent(intent)
 
@@ -284,6 +287,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        AppPrivacyDownloadWatcher.triggerImmediateSweep(applicationContext)
         // 回到应用前台时：
         // 若桌面悬浮窗是音乐小小模式，交还给应用内音乐小小模式（保持音乐不断播放）；
         // 若是视频小窗或压缩球，继续保留跨屏体验；若是文档桌面浮标，交还应用内文档小小模式
@@ -361,6 +365,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        AppPrivacyDownloadWatcher.stop(applicationContext)
+        AppPrivacyVaultEngine.clearPreviewCache(applicationContext)
         if (localSendInitialized) localSendEngine.stopDiscovery()
     }
 }

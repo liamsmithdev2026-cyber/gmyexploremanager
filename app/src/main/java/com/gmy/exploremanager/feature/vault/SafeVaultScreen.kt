@@ -5,8 +5,10 @@ import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -24,7 +26,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -67,6 +71,7 @@ private enum class VaultPickerMode {
  * - 「加密」面板：默认直接调用密码库当前最新密封默认密码（界面绝不露出明文），也支持单次改用临时手动密码；
  * - 「解密」面板：自动全盘并发扫描手机存储及 `.gmy_vault` 内所有 `.gmyenc` 密文，严格按修改时间倒序排列，点击后进入口令校验与预览/还原。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SafeVaultScreen(
     onBack: () -> Unit,
@@ -77,9 +82,12 @@ fun SafeVaultScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val palette = LocalGmyPalette.current
+    val haptic = LocalHapticFeedback.current
 
     var vaultConfig by remember { mutableStateOf(SafeVaultSettingsStore.load(context)) }
     var showSettingsPage by remember { mutableStateOf(false) }
+    var showPrivateUnlockDialog by remember { mutableStateOf(false) }
+    var appPrivacyReloadTick by remember { mutableIntStateOf(0) }
 
     var activeTab by remember { mutableStateOf(VaultActionTab.ENCRYPT) }
     var scannedCipherFiles by remember { mutableStateOf<List<VaultEncryptedEntry>>(emptyList()) }
@@ -110,6 +118,7 @@ fun SafeVaultScreen(
     var activePickerMode by remember { mutableStateOf<VaultPickerMode?>(null) }
     var pickerDestForSettingsDecrypt by remember { mutableStateOf(false) }
     var pickerDestForSettingsEncrypt by remember { mutableStateOf(false) }
+    var pickerDestForAppPrivacyWatchDir by remember { mutableStateOf(false) }
     var pendingDeleteVaultFile by remember { mutableStateOf<VaultEncryptedEntry?>(null) }
 
     // 全盘扫描所有 .gmyenc 文件并按最新修改时间排序
@@ -140,9 +149,18 @@ fun SafeVaultScreen(
     val vaultAccent = Color(0xFF22C55E)
     val dateFmt = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA) }
 
+    if (AppPrivacySession.isUnlocked && AppPrivacySession.showPrivateSpaceUi) {
+        AppPrivacyVaultHomeScreen(
+            onBack = { AppPrivacySession.showPrivateSpaceUi = false },
+            onOpenDecryptedFile = onOpenFile
+        )
+        return
+    }
+
     if (showSettingsPage) {
         SafeVaultSettingsPage(
             config = vaultConfig,
+            appPrivacyReloadTick = appPrivacyReloadTick,
             onUpdateConfig = { updated ->
                 val oldAlg = vaultConfig.defaultAlgorithm
                 val oldKdf = vaultConfig.defaultKdf
@@ -164,10 +182,18 @@ fun SafeVaultScreen(
             onPickCustomEncryptDir = {
                 pickerDestForSettingsEncrypt = true
                 pickerDestForSettingsDecrypt = false
+                pickerDestForAppPrivacyWatchDir = false
                 activePickerMode = VaultPickerMode.PICK_DESTINATION_DIR
             },
             onPickCustomDecryptDir = {
                 pickerDestForSettingsDecrypt = true
+                pickerDestForSettingsEncrypt = false
+                pickerDestForAppPrivacyWatchDir = false
+                activePickerMode = VaultPickerMode.PICK_DESTINATION_DIR
+            },
+            onPickAppPrivacyWatchDir = {
+                pickerDestForAppPrivacyWatchDir = true
+                pickerDestForSettingsDecrypt = false
                 pickerDestForSettingsEncrypt = false
                 activePickerMode = VaultPickerMode.PICK_DESTINATION_DIR
             },
@@ -183,14 +209,24 @@ fun SafeVaultScreen(
                 onConfirmFiles = { files ->
                     val pickedDir = files.firstOrNull()
                     if (mode == VaultPickerMode.PICK_DESTINATION_DIR && pickedDir != null) {
-                        val updated = if (pickerDestForSettingsDecrypt) {
-                            vaultConfig.copy(customDecryptOutDirPath = pickedDir.absolutePath)
+                        if (pickerDestForAppPrivacyWatchDir) {
+                            val curAppCfg = AppPrivacySettingsStore.load(context)
+                            val nextAppCfg = curAppCfg.copy(
+                                customWatchDirs = (curAppCfg.customWatchDirs + pickedDir.absolutePath).distinct()
+                            )
+                            AppPrivacySettingsStore.save(context, nextAppCfg)
+                            AppPrivacyDownloadWatcher.refreshWatcher(context)
+                            appPrivacyReloadTick++
                         } else {
-                            vaultConfig.copy(customEncryptOutDirPath = pickedDir.absolutePath)
+                            val updated = if (pickerDestForSettingsDecrypt) {
+                                vaultConfig.copy(customDecryptOutDirPath = pickedDir.absolutePath)
+                            } else {
+                                vaultConfig.copy(customEncryptOutDirPath = pickedDir.absolutePath)
+                            }
+                            vaultConfig = updated
+                            SafeVaultSettingsStore.save(context, updated)
+                            if (!pickerDestForSettingsDecrypt) customEncryptOutDir = pickedDir
                         }
-                        vaultConfig = updated
-                        SafeVaultSettingsStore.save(context, updated)
-                        if (!pickerDestForSettingsDecrypt) customEncryptOutDir = pickedDir
                     }
                     activePickerMode = null
                 }
@@ -709,70 +745,99 @@ fun SafeVaultScreen(
                     }
                 }
 
-                Button(
-                    enabled = !isEncrypting && selectedSources.isNotEmpty() && (readyWithSealed || readyWithManual),
-                    onClick = {
-                        feedbackMessage = null
-                        lastEncryptResult = null
-                        isEncrypting = true
-                        encryptProgress = 0f
-                        scope.launch {
-                            try {
-                                val res = if (readyWithSealed && activeSealedEntry != null) {
-                                    SafeVaultCryptoEngine.encryptWithSealedDefaultPassword(
-                                        context = context,
-                                        sealedEntry = activeSealedEntry,
-                                        sources = selectedSources,
-                                        saveMode = encryptSaveMode,
-                                        algorithm = selectedAlgorithm,
-                                        kdfMode = selectedKdf,
-                                        customOutputDir = customEncryptOutDir,
-                                        saveToVaultWhenDeleteSource = deleteSourcePutInVault,
-                                        onProgress = { done, total, stage ->
-                                            encryptProgress = (done.toFloat() / total.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
-                                            encryptStageText = stage
-                                        }
-                                    )
-                                } else {
-                                    SafeVaultCryptoEngine.encryptTargets(
-                                        sources = selectedSources,
-                                        passwordChars = manualEncryptPassword.toCharArray(),
-                                        saveMode = encryptSaveMode,
-                                        algorithm = selectedAlgorithm,
-                                        kdfMode = selectedKdf,
-                                        customOutputDir = customEncryptOutDir,
-                                        saveToVaultWhenDeleteSource = deleteSourcePutInVault,
-                                        onProgress = { done, total, stage ->
-                                            encryptProgress = (done.toFloat() / total.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
-                                            encryptStageText = stage
-                                        }
-                                    )
-                                }
-                                lastEncryptResult = res
-                                feedbackMessage = false to "加密完成：${res.outputFile.name}"
-                                if (res.sourceDeleted) {
-                                    selectedSources = emptyList()
-                                }
-                                manualEncryptPassword = ""
-                                manualEncryptPasswordConfirm = ""
-                                refreshTick++
-                                onVaultStorageChanged()
-                            } catch (t: Throwable) {
-                                feedbackMessage = true to ("加密失败：${t.message ?: t.javaClass.simpleName}")
-                            } finally {
-                                isEncrypting = false
-                            }
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = vaultAccent),
+                val canRunEncrypt = !isEncrypting && selectedSources.isNotEmpty() && (readyWithSealed || readyWithManual)
+                Surface(
+                    color = if (canRunEncrypt) vaultAccent else vaultAccent.copy(alpha = 0.36f),
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(50.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .combinedClickable(
+                            onClick = {
+                                if (!canRunEncrypt) return@combinedClickable
+                                feedbackMessage = null
+                                lastEncryptResult = null
+                                isEncrypting = true
+                                encryptProgress = 0f
+                                scope.launch {
+                                    try {
+                                        val res = if (readyWithSealed && activeSealedEntry != null) {
+                                            SafeVaultCryptoEngine.encryptWithSealedDefaultPassword(
+                                                context = context,
+                                                sealedEntry = activeSealedEntry,
+                                                sources = selectedSources,
+                                                saveMode = encryptSaveMode,
+                                                algorithm = selectedAlgorithm,
+                                                kdfMode = selectedKdf,
+                                                customOutputDir = customEncryptOutDir,
+                                                saveToVaultWhenDeleteSource = deleteSourcePutInVault,
+                                                onProgress = { done, total, stage ->
+                                                    encryptProgress = (done.toFloat() / total.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+                                                    encryptStageText = stage
+                                                }
+                                            )
+                                        } else {
+                                            SafeVaultCryptoEngine.encryptTargets(
+                                                sources = selectedSources,
+                                                passwordChars = manualEncryptPassword.toCharArray(),
+                                                saveMode = encryptSaveMode,
+                                                algorithm = selectedAlgorithm,
+                                                kdfMode = selectedKdf,
+                                                customOutputDir = customEncryptOutDir,
+                                                saveToVaultWhenDeleteSource = deleteSourcePutInVault,
+                                                onProgress = { done, total, stage ->
+                                                    encryptProgress = (done.toFloat() / total.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+                                                    encryptStageText = stage
+                                                }
+                                            )
+                                        }
+                                        lastEncryptResult = res
+                                        feedbackMessage = false to "加密完成：${res.outputFile.name}"
+                                        if (res.sourceDeleted) {
+                                            selectedSources = emptyList()
+                                        }
+                                        manualEncryptPassword = ""
+                                        manualEncryptPasswordConfirm = ""
+                                        refreshTick++
+                                        onVaultStorageChanged()
+                                    } catch (t: Throwable) {
+                                        feedbackMessage = true to ("加密失败：${t.message ?: t.javaClass.simpleName}")
+                                    } finally {
+                                        isEncrypting = false
+                                    }
+                                }
+                            },
+                            onLongClick = {
+                                if (isEncrypting) return@combinedClickable
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                if (AppPrivacySession.isUnlocked) {
+                                    AppPrivacySession.showPrivateSpaceUi = true
+                                } else {
+                                    showPrivateUnlockDialog = true
+                                }
+                            }
+                        )
                 ) {
-                    Icon(Icons.Default.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("开始对称加密 (${selectedAlgorithm.shortBadge})", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = if (canRunEncrypt) Color.White else Color.White.copy(alpha = 0.65f),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "开始对称加密 (${selectedAlgorithm.shortBadge})",
+                            color = if (canRunEncrypt) Color.White else Color.White.copy(alpha = 0.65f),
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
 
                 Spacer(Modifier.height(12.dp))
@@ -1027,6 +1092,20 @@ fun SafeVaultScreen(
             }
         )
     }
+
+    if (showPrivateUnlockDialog) {
+        PrivateSpaceUnlockDialog(
+            onDismiss = { showPrivateUnlockDialog = false },
+            onGoToSettings = {
+                showPrivateUnlockDialog = false
+                showSettingsPage = true
+            },
+            onUnlocked = {
+                showPrivateUnlockDialog = false
+                AppPrivacySession.showPrivateSpaceUi = true
+            }
+        )
+    }
 }
 
 /**
@@ -1041,10 +1120,12 @@ fun SafeVaultScreen(
 @Composable
 private fun SafeVaultSettingsPage(
     config: SafeVaultConfig,
+    appPrivacyReloadTick: Int = 0,
     onUpdateConfig: (SafeVaultConfig) -> Unit,
     onConfigReplaced: (SafeVaultConfig) -> Unit,
     onPickCustomEncryptDir: () -> Unit,
     onPickCustomDecryptDir: () -> Unit,
+    onPickAppPrivacyWatchDir: () -> Unit = {},
     onOpenVaultDir: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -1445,6 +1526,13 @@ private fun SafeVaultSettingsPage(
                     Text("清理预览缓存", color = GmyColors.TextPrimary, fontSize = 12.sp)
                 }
             }
+
+            // 六、应用加密（设置最底部新增：X/受保护应用下载自动加密移入私密空间）
+            AppEncryptionSettingsSection(
+                externalReloadTick = appPrivacyReloadTick,
+                onPickCustomFolder = onPickAppPrivacyWatchDir,
+                onStatusMessage = { msg -> statusBanner = msg }
+            )
 
             Spacer(Modifier.height(16.dp))
         }

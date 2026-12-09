@@ -53,9 +53,15 @@ import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -64,6 +70,9 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.IntOffset
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -1016,8 +1025,9 @@ fun CategoryBrowserScreen(
     // 动态创建的本地文件补充列表（例如新建 .txt/.md 或合成的 .pdf）
     val newlyCreatedFiles = remember { mutableStateListOf<FileItem>() }
 
-    // 文档页 4 大工具弹窗状态
+    // 文档页工具与搜索浮层状态
     var showNewDocDialog by remember { mutableStateOf(false) }
+    var showDocumentSearchOverlay by remember { mutableStateOf(false) }
     var showImagesToPdfDialog by remember { mutableStateOf(false) }
     var showPrintPickerDialog by remember { mutableStateOf(false) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
@@ -1047,7 +1057,6 @@ fun CategoryBrowserScreen(
     var newCategoryTagName by remember { mutableStateOf("") }
     var newCategoryTagColor by remember { mutableStateOf(FileTagManager.presetColors.first()) }
     var screenshotLocalFiles by remember(categoryKey) { mutableStateOf<List<FileItem>>(emptyList()) }
-    var showTopMoreMenu by remember { mutableStateOf(false) }
     var showArchiveSettingsDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(categoryKey) {
@@ -1091,8 +1100,8 @@ fun CategoryBrowserScreen(
     androidx.activity.compose.BackHandler {
         when {
             pendingShareItems.isNotEmpty() -> pendingShareItems = emptyList()
+            showDocumentSearchOverlay -> showDocumentSearchOverlay = false
             showArchiveSettingsDialog -> showArchiveSettingsDialog = false
-            showTopMoreMenu -> showTopMoreMenu = false
             showEncryptSelectionDialog -> if (!isEncryptingSelection) showEncryptSelectionDialog = false
             showCompressZipDialog -> if (!isCompressingZip) showCompressZipDialog = false
             showMoreActionSheet -> showMoreActionSheet = false
@@ -1210,7 +1219,15 @@ fun CategoryBrowserScreen(
             if (item.path !in deletedPaths) map[item.path] = item
         }
         for (item in newlyCreatedFiles) {
-            if (item.path !in deletedPaths) map[item.path] = item
+            if (item.path !in deletedPaths) {
+                val diskFile = File(item.path)
+                if (diskFile.exists()) {
+                    map[item.path] = item.copy(
+                        sizeBytes = diskFile.length(),
+                        lastModified = diskFile.lastModified()
+                    )
+                }
+            }
         }
         return map.values.toList()
     }
@@ -1394,7 +1411,12 @@ fun CategoryBrowserScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(onClick = {
-                        if (categoryKey == "TAG" && activeTagFilter != null) {
+                        if (showDocumentSearchOverlay) {
+                            showDocumentSearchOverlay = false
+                        } else if (showSearchBar) {
+                            showSearchBar = false
+                            searchKeyword = ""
+                        } else if (categoryKey == "TAG" && activeTagFilter != null) {
                             activeTagFilter = null
                         } else {
                             onBack()
@@ -1402,111 +1424,93 @@ fun CategoryBrowserScreen(
                     }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = GmyColors.TextPrimary)
                     }
-                    Text(
-                        text = if (categoryKey == "TAG" && activeTagFilter != null) activeTagFilter!!.name else title,
-                        color = GmyColors.TextPrimary,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f)
-                    )
-                    IconButton(onClick = { showSearchBar = !showSearchBar }) {
-                        Icon(Icons.Default.Search, contentDescription = "搜索", tint = GmyColors.TextPrimary)
-                    }
-                    if (categoryKey == "TAG" && activeTagFilter == null) {
-                        IconButton(onClick = { showCreateTagFromCategory = true }) {
-                            Icon(Icons.Default.Add, contentDescription = "新建标签", tint = GmyColors.TextPrimary)
+                    if (showSearchBar && categoryKey != "DOCUMENT") {
+                        val catSearchFocus = remember { FocusRequester() }
+                        LaunchedEffect(Unit) {
+                            delay(50L)
+                            runCatching { catSearchFocus.requestFocus() }
                         }
-                    }
-                    IconButton(onClick = {
-                        if (filteredFiles.isNotEmpty()) {
-                            selectedPaths = setOf(filteredFiles.first().path)
-                        }
-                    }) {
-                        Icon(Icons.Default.CheckBox, contentDescription = "多选", tint = GmyColors.TextPrimary)
-                    }
-                    Box {
-                        IconButton(onClick = { showTopMoreMenu = true }) {
-                            Icon(Icons.Default.MoreVert, contentDescription = "更多", tint = GmyColors.TextPrimary)
-                        }
-                        DropdownMenu(
-                            expanded = showTopMoreMenu,
-                            onDismissRequest = { showTopMoreMenu = false },
-                            containerColor = GmyColors.SurfaceElevated
+                        Surface(
+                            shape = CircleShape,
+                            color = GmyColors.SurfaceElevated,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(38.dp)
+                                .padding(end = 6.dp)
                         ) {
-                            if (categoryKey == "ARCHIVE") {
-                                DropdownMenuItem(
-                                    text = { Text("压缩包设置（默认解压密码）", color = GmyColors.AmberGold, fontWeight = FontWeight.SemiBold) },
-                                    leadingIcon = { Icon(Icons.Default.Settings, null, tint = GmyColors.AmberGold) },
-                                    onClick = {
-                                        showTopMoreMenu = false
-                                        showArchiveSettingsDialog = true
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier.weight(1f),
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
+                                    if (searchKeyword.isEmpty()) {
+                                        Text(
+                                            text = "在 $title 中搜索文件名...",
+                                            color = GmyColors.TextSecondary,
+                                            fontSize = 13.sp,
+                                            maxLines = 1
+                                        )
                                     }
-                                )
-                            }
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        if (sortMode == CategorySortMode.TIME_DESC) "切换为时间升序 ↑" else "切换为时间降序 ↓",
-                                        color = GmyColors.TextPrimary
+                                    BasicTextField(
+                                        value = searchKeyword,
+                                        onValueChange = { searchKeyword = it },
+                                        singleLine = true,
+                                        textStyle = TextStyle(color = GmyColors.TextPrimary, fontSize = 14.sp),
+                                        cursorBrush = SolidColor(GmyColors.AmberGold),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .focusRequester(catSearchFocus)
                                     )
-                                },
-                                leadingIcon = { Icon(Icons.Default.SwapVert, null, tint = GmyColors.TextPrimary) },
-                                onClick = {
-                                    showTopMoreMenu = false
-                                    sortMode = if (sortMode == CategorySortMode.TIME_DESC) {
-                                        CategorySortMode.TIME_ASC
-                                    } else {
-                                        CategorySortMode.TIME_DESC
-                                    }
                                 }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("全选当前 (${filteredFiles.size})", color = GmyColors.TextPrimary) },
-                                leadingIcon = { Icon(Icons.Default.DoneAll, null, tint = GmyColors.TextPrimary) },
-                                onClick = {
-                                    showTopMoreMenu = false
-                                    if (filteredFiles.isNotEmpty()) {
-                                        selectedPaths = filteredFiles.map { it.path }.toSet()
-                                    }
+                                if (searchKeyword.isNotEmpty()) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "清除",
+                                        tint = GmyColors.TextSecondary,
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .clickable { searchKeyword = "" }
+                                    )
                                 }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("刷新列表", color = GmyColors.TextPrimary) },
-                                leadingIcon = { Icon(Icons.Default.Refresh, null, tint = GmyColors.TextPrimary) },
-                                onClick = {
-                                    showTopMoreMenu = false
-                                    pendingDeepScan = false
-                                    isRefreshing = true
-                                    forceRefreshTick++
-                                }
-                            )
-                            if (categoryKey in supportedPriorityCategories) {
-                                DropdownMenuItem(
-                                    text = { Text("全盘深度扫描", color = GmyColors.AmberGold) },
-                                    leadingIcon = { Icon(Icons.Default.Radar, null, tint = GmyColors.AmberGold) },
-                                    onClick = {
-                                        showTopMoreMenu = false
-                                        pendingDeepScan = true
-                                        isRefreshing = true
-                                        forceRefreshTick++
-                                    }
-                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = if (categoryKey == "TAG" && activeTagFilter != null) activeTagFilter!!.name else title,
+                            color = GmyColors.TextPrimary,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = {
+                            if (categoryKey == "DOCUMENT") {
+                                showDocumentSearchOverlay = true
+                            } else {
+                                showSearchBar = true
+                            }
+                        }) {
+                            Icon(Icons.Default.Search, contentDescription = "搜索", tint = GmyColors.TextPrimary)
+                        }
+                        if (categoryKey == "DOCUMENT") {
+                            IconButton(onClick = { showNewDocDialog = true }) {
+                                Icon(Icons.Default.NoteAdd, contentDescription = "新建文档", tint = GmyColors.TextPrimary)
+                            }
+                        } else if (categoryKey == "TAG" && activeTagFilter == null) {
+                            IconButton(onClick = { showCreateTagFromCategory = true }) {
+                                Icon(Icons.Default.Add, contentDescription = "新建标签", tint = GmyColors.TextPrimary)
+                            }
+                        } else if (categoryKey == "ARCHIVE") {
+                            IconButton(onClick = { showArchiveSettingsDialog = true }) {
+                                Icon(Icons.Default.Settings, contentDescription = "压缩包设置", tint = GmyColors.TextPrimary)
                             }
                         }
                     }
                 }
-            }
-
-            if (showSearchBar) {
-                OutlinedTextField(
-                    value = searchKeyword,
-                    onValueChange = { searchKeyword = it },
-                    placeholder = { Text("在 $title 中搜索文件名...", color = GmyColors.TextSecondary, fontSize = 13.sp) },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp)
-                )
             }
 
             statusBanner?.let { msg ->
@@ -1524,21 +1528,6 @@ fun CategoryBrowserScreen(
                         fontSize = 12.sp,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                     )
-                }
-            }
-
-            // 2. 步骤 07 (Prompt 07)：文档页专属顶部 4 大快捷功能栏 (新建文档 / 拍照转文档 / 格式转换 / 文档打印)
-            if (categoryKey == "DOCUMENT") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    DocQuickTool("新建文档", Icons.Default.NoteAdd) { showNewDocDialog = true }
-                    DocQuickTool("拍照转文档", Icons.Default.CameraAlt) { showImagesToPdfDialog = true }
-                    DocQuickTool("格式转换", Icons.Default.Transform) { showImagesToPdfDialog = true }
-                    DocQuickTool("文档打印", Icons.Default.Print) { showPrintPickerDialog = true }
                 }
             }
 
@@ -2993,83 +2982,218 @@ fun CategoryBrowserScreen(
         )
     }
 
-    // 弹窗 1：新建 .txt 或 .md 文档对话框（步骤 07 要求）
+    // 弹窗 1：极速极简新建 .md / .txt 文档弹窗（秒呼出键盘，无格式/模板/文件夹干扰，留空即按今日日期时间命名）
     if (showNewDocDialog) {
-        var docName by remember { mutableStateOf("未命名笔记_${System.currentTimeMillis() % 1000}") }
+        val palette = LocalGmyPalette.current
+        val keyboardController = LocalSoftwareKeyboardController.current
+        val titleFocusRequester = remember { FocusRequester() }
+        val defaultStampTitle = remember {
+            SimpleDateFormat("yyyy-MM-dd_HHmmss", Locale.CHINA).format(Date())
+        }
+        var docName by remember { mutableStateOf("") }
         var docExt by remember { mutableStateOf("md") }
-        var docContent by remember { mutableStateOf("# GMY 文档笔记\n\n在此输入正文内容...") }
 
-        AlertDialog(
-            onDismissRequest = { showNewDocDialog = false },
-            containerColor = GmyColors.SurfaceElevated,
-            title = { Text("新建文本 / Markdown 文档", color = GmyColors.TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
-                            selected = docExt == "md",
-                            onClick = { docExt = "md" },
-                            label = { Text("Markdown (.md)") }
-                        )
-                        FilterChip(
-                            selected = docExt == "txt",
-                            onClick = { docExt = "txt" },
-                            label = { Text("纯文本 (.txt)") }
-                        )
-                    }
-                    OutlinedTextField(
-                        value = docName,
-                        onValueChange = { docName = it },
-                        label = { Text("文件名") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = docContent,
-                        onValueChange = { docContent = it },
-                        label = { Text("初始内容") },
-                        minLines = 4,
-                        maxLines = 6,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
+        fun submitCreateDocument() {
+            val docsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS).apply { mkdirs() }
+            val rawBase = docName.trim()
+                .removeSuffix(".md")
+                .removeSuffix(".txt")
+                .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                .trim()
+                .ifEmpty { defaultStampTitle }
+            var targetFile = File(docsDir, "$rawBase.$docExt")
+            var suffixIdx = 1
+            while (targetFile.exists()) {
+                targetFile = File(docsDir, "${rawBase}_$suffixIdx.$docExt")
+                suffixIdx++
+            }
+            runCatching {
+                GmyTextEditorSessionManager.pendingDraftPaths.add(targetFile.absolutePath)
+                val newItem = FileItem(
+                    path = targetFile.absolutePath,
+                    name = targetFile.name,
+                    isDirectory = false,
+                    sizeBytes = 0L,
+                    lastModified = System.currentTimeMillis(),
+                    extension = docExt,
+                    category = StorageCategory.DOCUMENT
+                )
+                newlyCreatedFiles.add(0, newItem)
+                keyboardController?.hide()
+                showNewDocDialog = false
+                onOpenFile(newItem)
+            }.onFailure { e ->
+                statusBanner = "创建文档失败: ${e.message}"
+                keyboardController?.hide()
+                showNewDocDialog = false
+            }
+        }
+
+        LaunchedEffect(Unit) {
+            delay(60L)
+            runCatching { titleFocusRequester.requestFocus() }
+            keyboardController?.show()
+        }
+
+        Dialog(
+            onDismissRequest = {
+                keyboardController?.hide()
+                showNewDocDialog = false
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val docsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS).apply { mkdirs() }
-                        val cleanName = docName.trim().removeSuffix(".md").removeSuffix(".txt").ifEmpty { "note" }
-                        val targetFile = File(docsDir, "$cleanName.$docExt")
-                        runCatching {
-                            targetFile.writeText(docContent, Charsets.UTF_8)
-                            val newItem = FileItem(
-                                path = targetFile.absolutePath,
-                                name = targetFile.name,
-                                isDirectory = false,
-                                sizeBytes = targetFile.length(),
-                                lastModified = targetFile.lastModified(),
-                                extension = docExt,
-                                category = StorageCategory.DOCUMENT
-                            )
-                            newlyCreatedFiles.add(0, newItem)
-                            showNewDocDialog = false
-                            onOpenFile(newItem)
-                        }.onFailure { e ->
-                            statusBanner = "创建文档失败: ${e.message}"
-                            showNewDocDialog = false
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = GmyColors.AmberGold)
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = if (palette.isDark) Color(0xFF232428) else Color.White,
+                tonalElevation = 10.dp,
+                shadowElevation = 16.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    Text("创建并打开", color = Color.Black, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showNewDocDialog = false }) {
-                    Text("取消", color = GmyColors.TextSecondary)
+                    Text(
+                        text = "新建文档",
+                        color = GmyColors.TextPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    // 名称输入行 + 后缀展示
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "名称（留空默认今日日期时间）",
+                            color = GmyColors.TextSecondary,
+                            fontSize = 12.sp
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 6.dp),
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
+                                    if (docName.isEmpty()) {
+                                        Text(
+                                            text = defaultStampTitle,
+                                            color = GmyColors.TextSecondary.copy(alpha = 0.65f),
+                                            fontSize = 16.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    BasicTextField(
+                                        value = docName,
+                                        onValueChange = { docName = it },
+                                        singleLine = true,
+                                        textStyle = TextStyle(
+                                            color = GmyColors.TextPrimary,
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.Medium
+                                        ),
+                                        cursorBrush = SolidColor(GmyColors.AmberGold),
+                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                        keyboardActions = KeyboardActions(onDone = { submitCreateDocument() }),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .focusRequester(titleFocusRequester)
+                                    )
+                                }
+                                HorizontalDivider(
+                                    thickness = 1.6.dp,
+                                    color = GmyColors.AmberGold
+                                )
+                            }
+
+                            Surface(
+                                color = GmyColors.SurfaceElevated,
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text(
+                                    text = ".$docExt",
+                                    color = GmyColors.AmberGold,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // 仅保留文件类型选择（Markdown / 纯文本）
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "文件类型",
+                            color = GmyColors.TextSecondary,
+                            fontSize = 12.sp
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            listOf("md" to "Markdown (.md)", "txt" to "纯文本 (.txt)").forEach { (ext, label) ->
+                                val selected = docExt == ext
+                                Surface(
+                                    color = if (selected) GmyColors.AmberGoldDim else GmyColors.SurfaceElevated,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = androidx.compose.foundation.BorderStroke(
+                                        width = if (selected) 1.4.dp else 0.8.dp,
+                                        color = if (selected) GmyColors.AmberGold else GmyColors.DividerSubtle
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { docExt = ext }
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (selected) GmyColors.AmberGold else GmyColors.TextPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.padding(vertical = 10.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 底部极简操作按钮
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(
+                            onClick = {
+                                keyboardController?.hide()
+                                showNewDocDialog = false
+                            }
+                        ) {
+                            Text("取消", color = GmyColors.TextSecondary, fontSize = 15.sp)
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(
+                            onClick = { submitCreateDocument() },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = GmyColors.AmberGold)
+                        ) {
+                            Text("确定", color = Color.Black, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
             }
-        )
+        }
     }
 
     // 弹窗 2：拍照转文档 / 多图合成导出单个 PDF 对话框（步骤 07 原生 PdfDocument 实现）
@@ -3600,20 +3724,19 @@ fun CategoryBrowserScreen(
             onDismiss = { showArchiveSettingsDialog = false }
         )
     }
-}
 
-@Composable
-private fun DocQuickTool(label: String, icon: ImageVector, onClick: () -> Unit) {
-    Column(
-        modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
-            .clickable { onClick() }
-            .padding(horizontal = 6.dp, vertical = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Icon(icon, contentDescription = label, tint = GmyColors.TextPrimary, modifier = Modifier.size(26.dp))
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(label, color = GmyColors.TextSecondary, fontSize = 12.sp)
+    if (showDocumentSearchOverlay && categoryKey == "DOCUMENT") {
+        val docPool = remember(mergedFiles) {
+            mergedFiles.filter { it.extension.lowercase() in DOC_CAT_EXTS }
+        }
+        DocumentSearchOverlayScreen(
+            documents = docPool,
+            onOpenFile = { doc ->
+                showDocumentSearchOverlay = false
+                onOpenFile(doc)
+            },
+            onClose = { showDocumentSearchOverlay = false }
+        )
     }
 }
 
