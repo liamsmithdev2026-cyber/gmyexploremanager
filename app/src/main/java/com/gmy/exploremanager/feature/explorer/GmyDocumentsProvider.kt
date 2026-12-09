@@ -16,9 +16,11 @@ import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.provider.DocumentsContract.Root
 import android.provider.DocumentsProvider
+import android.provider.MediaStore
 import android.util.Size
 import android.webkit.MimeTypeMap
 import com.gmy.exploremanager.R
+import com.gmy.exploremanager.core.model.StorageCategory
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -27,10 +29,10 @@ import java.util.ArrayDeque
 /**
  * Storage Access Framework (SAF) DocumentsProvider implementation.
  *
- * Exposes internal storage and mounted removable volumes (SD / USB OTG)
- * so GMY文件管理 always appears in the system "打开文档" (DocumentsUI) drawer
- * across ACTION_OPEN_DOCUMENT, ACTION_OPEN_DOCUMENT_TREE, ACTION_CREATE_DOCUMENT,
- * and ACTION_GET_CONTENT.
+ * Exposes GMY's structured smart view (最近 / 文档 / 图片 / 视频 / 音频 / 压缩包 / 安装包 /
+ * 下载 / 微信 / QQ / 截屏 / 蓝牙 / 手机存储) plus mounted removable volumes (SD / USB OTG)
+ * so picking files from Android's system "打开文档" (DocumentsUI) is as fast and clean
+ * as inside GMY文件管理 itself.
  */
 class GmyDocumentsProvider : DocumentsProvider() {
 
@@ -39,7 +41,15 @@ class GmyDocumentsProvider : DocumentsProvider() {
         val directory: File,
         val title: String,
         val summary: String?,
+        val documentId: String,
         val documentDisplayName: String
+    )
+
+    private data class VirtualFolderSpec(
+        val documentId: String,
+        val displayName: String,
+        val iconRes: Int,
+        val summary: String? = null
     )
 
     override fun onCreate(): Boolean = true
@@ -52,7 +62,6 @@ class GmyDocumentsProvider : DocumentsProvider() {
 
         val roots = getExposedRoots(ctx, appTitle)
         for (root in roots) {
-            val docId = canonicalPathOrAbs(root.directory)
             val usableBytes = runCatching { root.directory.usableSpace }.getOrDefault(0L)
             val totalBytes = runCatching { root.directory.totalSpace }.getOrDefault(0L)
 
@@ -64,12 +73,13 @@ class GmyDocumentsProvider : DocumentsProvider() {
                     Root.FLAG_LOCAL_ONLY or
                         Root.FLAG_SUPPORTS_CREATE or
                         Root.FLAG_SUPPORTS_IS_CHILD or
-                        Root.FLAG_SUPPORTS_SEARCH
+                        Root.FLAG_SUPPORTS_SEARCH or
+                        Root.FLAG_SUPPORTS_RECENTS
                 )
                 add(Root.COLUMN_ICON, appIcon)
                 add(Root.COLUMN_TITLE, root.title)
                 add(Root.COLUMN_SUMMARY, root.summary)
-                add(Root.COLUMN_DOCUMENT_ID, docId)
+                add(Root.COLUMN_DOCUMENT_ID, root.documentId)
                 add(Root.COLUMN_AVAILABLE_BYTES, usableBytes)
                 add(Root.COLUMN_CAPACITY_BYTES, totalBytes)
             }
@@ -79,9 +89,34 @@ class GmyDocumentsProvider : DocumentsProvider() {
 
     override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
         val result = MatrixCursor(projection ?: DEFAULT_DOCUMENT_PROJECTION)
+        val ctx = context ?: throw FileNotFoundException("Context unavailable")
+
+        if (documentId == VIRTUAL_HOME) {
+            val appTitle = runCatching { ctx.getString(R.string.app_name) }.getOrDefault("GMY文件管理")
+            val appIcon = ctx.applicationInfo.icon.takeIf { it != 0 } ?: R.drawable.ic_cat_document
+            includeVirtualFolder(
+                cursor = result,
+                spec = VirtualFolderSpec(VIRTUAL_HOME, appTitle, appIcon),
+                lastModified = System.currentTimeMillis(),
+                supportsCreate = true
+            )
+            return result
+        }
+
+        val virtualSpec = VIRTUAL_FOLDERS.firstOrNull { it.documentId == documentId }
+        if (virtualSpec != null) {
+            includeVirtualFolder(
+                cursor = result,
+                spec = virtualSpec,
+                lastModified = System.currentTimeMillis(),
+                supportsCreate = documentId == VIRTUAL_DOC || documentId == VIRTUAL_QUICK_DOWNLOAD
+            )
+            return result
+        }
+
         val file = resolveDocumentFile(documentId)
-        val matchingRoot = findMatchingRoot(file)
-        includeFile(result, file, matchingRoot)
+        val matchingRoot = findMatchingRealRoot(file)
+        includeFile(result, file, overrideDisplayName = matchingRoot)
         return result
     }
 
@@ -91,6 +126,58 @@ class GmyDocumentsProvider : DocumentsProvider() {
         sortOrder: String?
     ): Cursor {
         val result = MatrixCursor(projection ?: DEFAULT_DOCUMENT_PROJECTION)
+        val ctx = context ?: return result
+
+        if (parentDocumentId == VIRTUAL_HOME) {
+            val baseTime = System.currentTimeMillis()
+            VIRTUAL_FOLDERS.forEachIndexed { index, spec ->
+                includeVirtualFolder(
+                    cursor = result,
+                    spec = spec,
+                    lastModified = baseTime - index * 60_000L,
+                    supportsCreate = spec.documentId == VIRTUAL_DOC || spec.documentId == VIRTUAL_QUICK_DOWNLOAD
+                )
+            }
+            val primaryDir = Environment.getExternalStorageDirectory()
+            if (primaryDir.exists()) {
+                includeFile(
+                    cursor = result,
+                    file = primaryDir,
+                    overrideDisplayName = "手机存储",
+                    overrideLastModified = baseTime - VIRTUAL_FOLDERS.size * 60_000L
+                )
+            }
+            return result
+        }
+
+        when (parentDocumentId) {
+            VIRTUAL_RECENT -> {
+                val files = collectRecentFiles(ctx, limit = 150)
+                for (file in files) {
+                    includeFile(result, file)
+                }
+                return result
+            }
+            VIRTUAL_DOC, VIRTUAL_IMAGE, VIRTUAL_VIDEO, VIRTUAL_AUDIO, VIRTUAL_ARCHIVE, VIRTUAL_APK -> {
+                val files = collectCategoryFiles(ctx, parentDocumentId, limit = 300)
+                for (file in files) {
+                    includeFile(result, file)
+                }
+                return result
+            }
+            VIRTUAL_QUICK_DOWNLOAD,
+            VIRTUAL_QUICK_WEIXIN,
+            VIRTUAL_QUICK_QQ,
+            VIRTUAL_QUICK_SCREENSHOTS,
+            VIRTUAL_QUICK_BLUETOOTH -> {
+                val files = collectQuickAccessFiles(ctx, parentDocumentId, limit = 250)
+                for (file in files) {
+                    includeFile(result, file)
+                }
+                return result
+            }
+        }
+
         val parent = resolveDocumentFile(parentDocumentId)
         if (!parent.isDirectory) {
             throw FileNotFoundException("Not a directory: $parentDocumentId")
@@ -98,21 +185,33 @@ class GmyDocumentsProvider : DocumentsProvider() {
 
         val children = runCatching { parent.listFiles() }.getOrNull()
         if (children != null) {
-            val sorted = children.sortedWith(
-                compareByDescending<File> { it.isDirectory }
-                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
-            )
-            for (child in sorted) {
-                includeFile(result, child, rootInfo = null)
+            val visible = children.filter { !it.name.startsWith(".") }
+            val dirs = visible.filter { it.isDirectory }
+                .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+            val files = visible.filter { it.isFile }
+                .sortedByDescending { runCatching { it.lastModified() }.getOrDefault(0L) }
+            for (child in dirs) {
+                includeFile(result, child)
+            }
+            for (child in files) {
+                includeFile(result, child)
             }
         }
 
-        context?.let { ctx ->
-            val notifyUri = DocumentsContract.buildChildDocumentsUri(
-                authority(ctx),
-                canonicalPathOrAbs(parent)
-            )
-            result.setNotificationUri(ctx.contentResolver, notifyUri)
+        val notifyUri = DocumentsContract.buildChildDocumentsUri(
+            authority(ctx),
+            canonicalPathOrAbs(parent)
+        )
+        result.setNotificationUri(ctx.contentResolver, notifyUri)
+        return result
+    }
+
+    override fun queryRecentDocuments(rootId: String, projection: Array<out String>?): Cursor {
+        val result = MatrixCursor(projection ?: DEFAULT_DOCUMENT_PROJECTION)
+        val ctx = context ?: return result
+        val recent = collectRecentFiles(ctx, limit = 64)
+        for (file in recent) {
+            includeFile(result, file)
         }
         return result
     }
@@ -122,6 +221,9 @@ class GmyDocumentsProvider : DocumentsProvider() {
         mode: String,
         signal: CancellationSignal?
     ): ParcelFileDescriptor {
+        if (documentId.startsWith(VIRTUAL_PREFIX)) {
+            throw FileNotFoundException("Virtual folder cannot be opened as a file: $documentId")
+        }
         val file = resolveDocumentFile(documentId)
         val accessMode = ParcelFileDescriptor.parseMode(mode)
         return ParcelFileDescriptor.open(file, accessMode)
@@ -132,6 +234,7 @@ class GmyDocumentsProvider : DocumentsProvider() {
         sizeHint: Point,
         signal: CancellationSignal?
     ): AssetFileDescriptor? {
+        if (documentId.startsWith(VIRTUAL_PREFIX)) return null
         val file = resolveDocumentFile(documentId)
         if (!file.isFile || !file.canRead()) return null
         val mime = resolveMimeType(file)
@@ -157,6 +260,18 @@ class GmyDocumentsProvider : DocumentsProvider() {
     }
 
     override fun isChildDocument(parentDocumentId: String, documentId: String): Boolean {
+        if (parentDocumentId == documentId) return true
+        if (parentDocumentId == VIRTUAL_HOME) {
+            if (documentId.startsWith(VIRTUAL_PREFIX)) return true
+            val file = runCatching { resolveDocumentFile(documentId) }.getOrNull() ?: return false
+            val primaryPath = canonicalPathOrAbs(Environment.getExternalStorageDirectory())
+            val childPath = canonicalPathOrAbs(file)
+            return childPath == primaryPath || childPath.startsWith("$primaryPath${File.separator}")
+        }
+        if (parentDocumentId.startsWith(VIRTUAL_PREFIX)) {
+            val file = runCatching { resolveDocumentFile(documentId) }.getOrNull() ?: return false
+            return file.isFile
+        }
         val parent = runCatching { resolveDocumentFile(parentDocumentId) }.getOrNull() ?: return false
         val child = runCatching { resolveDocumentFile(documentId) }.getOrNull() ?: return false
         val parentPath = canonicalPathOrAbs(parent)
@@ -169,7 +284,20 @@ class GmyDocumentsProvider : DocumentsProvider() {
         mimeType: String,
         displayName: String
     ): String {
-        val parent = resolveDocumentFile(parentDocumentId)
+        val parent = when (parentDocumentId) {
+            VIRTUAL_HOME, VIRTUAL_DOC -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+                .apply { mkdirs() }
+            VIRTUAL_QUICK_DOWNLOAD -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                .apply { mkdirs() }
+            else -> {
+                if (parentDocumentId.startsWith(VIRTUAL_PREFIX)) {
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+                        .apply { mkdirs() }
+                } else {
+                    resolveDocumentFile(parentDocumentId)
+                }
+            }
+        }
         if (!parent.isDirectory) {
             throw FileNotFoundException("Parent is not a directory: $parentDocumentId")
         }
@@ -192,8 +320,11 @@ class GmyDocumentsProvider : DocumentsProvider() {
     }
 
     override fun deleteDocument(documentId: String) {
+        if (documentId.startsWith(VIRTUAL_PREFIX)) {
+            throw FileNotFoundException("Cannot delete virtual folder: $documentId")
+        }
         val target = resolveDocumentFile(documentId)
-        if (findMatchingRoot(target) != null) {
+        if (findMatchingRealRoot(target) != null) {
             throw FileNotFoundException("Cannot delete root directory: $documentId")
         }
         val parent = target.parentFile
@@ -211,8 +342,11 @@ class GmyDocumentsProvider : DocumentsProvider() {
     }
 
     override fun renameDocument(documentId: String, displayName: String): String {
+        if (documentId.startsWith(VIRTUAL_PREFIX)) {
+            throw FileNotFoundException("Cannot rename virtual folder: $documentId")
+        }
         val target = resolveDocumentFile(documentId)
-        if (findMatchingRoot(target) != null) {
+        if (findMatchingRealRoot(target) != null) {
             throw FileNotFoundException("Cannot rename root directory: $documentId")
         }
         val parent = target.parentFile
@@ -234,44 +368,78 @@ class GmyDocumentsProvider : DocumentsProvider() {
     ): Cursor {
         val result = MatrixCursor(projection ?: DEFAULT_DOCUMENT_PROJECTION)
         val ctx = context ?: return result
+        val needle = query.trim()
+        if (needle.isEmpty()) return result
+
         val appTitle = runCatching { ctx.getString(R.string.app_name) }.getOrDefault("GMY文件管理")
         val root = getExposedRoots(ctx, appTitle).firstOrNull { it.rootId == rootId }
             ?: return result
 
-        val needle = query.trim()
-        if (needle.isEmpty()) return result
+        val seen = LinkedHashSet<String>()
+        val matches = ArrayList<File>(SEARCH_MAX_RESULTS)
 
-        val queue = ArrayDeque<Pair<File, Int>>()
-        queue.add(root.directory to 0)
-        var visited = 0
-        var matches = 0
-
-        while (queue.isNotEmpty() && visited < SEARCH_MAX_VISITED && matches < SEARCH_MAX_RESULTS) {
-            val (dir, depth) = queue.removeFirst()
-            val children = runCatching { dir.listFiles() }.getOrNull() ?: continue
-            for (child in children) {
-                visited++
-                if (child.name.startsWith(".")) continue
-                if (child.name.contains(needle, ignoreCase = true)) {
-                    includeFile(result, child, rootInfo = null)
-                    matches++
-                    if (matches >= SEARCH_MAX_RESULTS) break
-                }
-                if (child.isDirectory && depth < SEARCH_MAX_DEPTH) {
-                    queue.add(child to (depth + 1))
-                }
-                if (visited >= SEARCH_MAX_VISITED) break
+        if (root.rootId == PRIMARY_ROOT_ID) {
+            // 1. 先走 MediaStore 快速全文检索
+            queryMediaStoreMatchingFiles(ctx, needle, limit = SEARCH_MAX_RESULTS).forEach { file ->
+                val cp = canonicalPathOrAbs(file)
+                if (seen.add(cp)) matches.add(file)
             }
+            // 2. 补充扫描 Documents / Download / 我的文档（确保刚新建尚未入库的文件也能立刻搜到）
+            val primaryDir = Environment.getExternalStorageDirectory()
+            for (rel in DIRECT_SCAN_DIRS) {
+                if (matches.size >= SEARCH_MAX_RESULTS) break
+                val dir = File(primaryDir, rel)
+                if (dir.isDirectory) {
+                    bfsSearchDir(dir, needle, maxDepth = 4, seen = seen, out = matches)
+                }
+            }
+        } else {
+            bfsSearchDir(root.directory, needle, maxDepth = SEARCH_MAX_DEPTH, seen = seen, out = matches)
         }
+
+        matches.sortedByDescending { runCatching { it.lastModified() }.getOrDefault(0L) }
+            .take(SEARCH_MAX_RESULTS)
+            .forEach { file -> includeFile(result, file) }
+
         return result
     }
 
     override fun getDocumentType(documentId: String): String {
+        if (documentId.startsWith(VIRTUAL_PREFIX)) {
+            return Document.MIME_TYPE_DIR
+        }
         val file = resolveDocumentFile(documentId)
         return if (file.isDirectory) Document.MIME_TYPE_DIR else resolveMimeType(file)
     }
 
-    private fun includeFile(cursor: MatrixCursor, file: File, rootInfo: ExposedRoot?) {
+    private fun includeVirtualFolder(
+        cursor: MatrixCursor,
+        spec: VirtualFolderSpec,
+        lastModified: Long,
+        supportsCreate: Boolean
+    ) {
+        var flags = Document.FLAG_DIR_PREFERS_LAST_MODIFIED
+        if (supportsCreate) {
+            flags = flags or Document.FLAG_DIR_SUPPORTS_CREATE
+        }
+        cursor.newRow().apply {
+            add(Document.COLUMN_DOCUMENT_ID, spec.documentId)
+            add(Document.COLUMN_DISPLAY_NAME, spec.displayName)
+            add(Document.COLUMN_SIZE, null)
+            add(Document.COLUMN_MIME_TYPE, Document.MIME_TYPE_DIR)
+            add(Document.COLUMN_LAST_MODIFIED, lastModified)
+            add(Document.COLUMN_FLAGS, flags)
+            add(Document.COLUMN_ICON, spec.iconRes)
+            add(Document.COLUMN_SUMMARY, spec.summary)
+        }
+    }
+
+    private fun includeFile(
+        cursor: MatrixCursor,
+        file: File,
+        overrideDisplayName: String? = null,
+        overrideLastModified: Long? = null
+    ) {
         var flags = 0
         val writable = runCatching { file.canWrite() }.getOrDefault(false)
         if (file.isDirectory) {
@@ -281,7 +449,7 @@ class GmyDocumentsProvider : DocumentsProvider() {
         } else if (writable) {
             flags = flags or Document.FLAG_SUPPORTS_WRITE
         }
-        if (rootInfo == null && writable) {
+        if (overrideDisplayName == null && writable) {
             flags = flags or Document.FLAG_SUPPORTS_DELETE or Document.FLAG_SUPPORTS_RENAME
         }
 
@@ -294,9 +462,9 @@ class GmyDocumentsProvider : DocumentsProvider() {
             flags = flags or Document.FLAG_SUPPORTS_THUMBNAIL
         }
 
-        val displayName = rootInfo?.documentDisplayName ?: file.name
+        val displayName = overrideDisplayName ?: file.name
         val docId = canonicalPathOrAbs(file)
-        val lastModified = runCatching { file.lastModified() }.getOrDefault(0L)
+        val lastModified = overrideLastModified ?: runCatching { file.lastModified() }.getOrDefault(0L)
         val size: Long? = if (file.isDirectory) null else runCatching { file.length() }.getOrDefault(0L)
 
         cursor.newRow().apply {
@@ -307,6 +475,220 @@ class GmyDocumentsProvider : DocumentsProvider() {
             add(Document.COLUMN_LAST_MODIFIED, lastModified)
             add(Document.COLUMN_FLAGS, flags)
         }
+    }
+
+    private fun collectRecentFiles(ctx: Context, limit: Int): List<File> {
+        val seen = LinkedHashMap<String, File>()
+        val primaryDir = Environment.getExternalStorageDirectory()
+
+        for (rel in DIRECT_SCAN_DIRS) {
+            val dir = File(primaryDir, rel)
+            if (dir.isDirectory) {
+                collectFilesFromDir(dir, maxDepth = 3, seen = seen)
+            }
+        }
+
+        queryMediaStoreFiles(ctx, limit = limit * 2).forEach { file ->
+            if (!isJunkOrHiddenFile(file)) {
+                seen.putIfAbsent(canonicalPathOrAbs(file), file)
+            }
+        }
+
+        return seen.values
+            .sortedByDescending { runCatching { it.lastModified() }.getOrDefault(0L) }
+            .take(limit)
+    }
+
+    private fun collectCategoryFiles(ctx: Context, categoryId: String, limit: Int): List<File> {
+        val allowedExts = when (categoryId) {
+            VIRTUAL_DOC -> DOC_EXTENSIONS
+            VIRTUAL_IMAGE -> StorageCategory.IMAGE.extensions
+            VIRTUAL_VIDEO -> StorageCategory.VIDEO.extensions
+            VIRTUAL_AUDIO -> StorageCategory.AUDIO.extensions
+            VIRTUAL_ARCHIVE -> StorageCategory.ARCHIVE.extensions
+            VIRTUAL_APK -> StorageCategory.APK.extensions
+            else -> emptySet()
+        }
+        if (allowedExts.isEmpty()) return emptyList()
+
+        val seen = LinkedHashMap<String, File>()
+        val primaryDir = Environment.getExternalStorageDirectory()
+        val directDirs = when (categoryId) {
+            VIRTUAL_DOC -> DIRECT_SCAN_DIRS + listOf("Download/WeiXin", "Download/QQ", "Tencent/QQfile_recv")
+            else -> listOf("Documents", "Download", "DCIM/Screenshots", "Pictures/Screenshots")
+        }
+
+        for (rel in directDirs) {
+            val dir = File(primaryDir, rel)
+            if (dir.isDirectory) {
+                collectFilesFromDir(dir, maxDepth = 3, seen = seen) { file ->
+                    file.extension.lowercase() in allowedExts
+                }
+            }
+        }
+
+        queryMediaStoreFiles(ctx, limit = 1000).forEach { file ->
+            if (!isJunkOrHiddenFile(file) && file.extension.lowercase() in allowedExts) {
+                seen.putIfAbsent(canonicalPathOrAbs(file), file)
+            }
+        }
+
+        return seen.values
+            .sortedByDescending { runCatching { it.lastModified() }.getOrDefault(0L) }
+            .take(limit)
+    }
+
+    private fun collectQuickAccessFiles(ctx: Context, quickId: String, limit: Int): List<File> {
+        val primaryDir = Environment.getExternalStorageDirectory()
+        val relDirs = when (quickId) {
+            VIRTUAL_QUICK_DOWNLOAD -> listOf("Download")
+            VIRTUAL_QUICK_WEIXIN -> listOf(
+                "Download/WeiXin",
+                "Pictures/WeiXin",
+                "DCIM/WeiXin",
+                "Movies/WeiXin",
+                "Android/data/com.tencent.mm/MicroMsg/Download",
+                "Android/data/com.tencent.mm/MicroMsg/WeiXin"
+            )
+            VIRTUAL_QUICK_QQ -> listOf(
+                "Download/QQ",
+                "Pictures/QQ",
+                "Movies/QQ",
+                "Tencent/QQfile_recv",
+                "Tencent/QQ_Images",
+                "Android/data/com.tencent.mobileqq/Tencent/QQfile_recv"
+            )
+            VIRTUAL_QUICK_SCREENSHOTS -> listOf("DCIM/Screenshots", "Pictures/Screenshots")
+            VIRTUAL_QUICK_BLUETOOTH -> listOf("bluetooth", "Download/bluetooth")
+            else -> emptyList()
+        }
+
+        val seen = LinkedHashMap<String, File>()
+        for (rel in relDirs) {
+            val dir = File(primaryDir, rel)
+            if (dir.isDirectory) {
+                collectFilesFromDir(dir, maxDepth = 3, seen = seen)
+            }
+        }
+        return seen.values
+            .sortedByDescending { runCatching { it.lastModified() }.getOrDefault(0L) }
+            .take(limit)
+    }
+
+    private fun collectFilesFromDir(
+        rootDir: File,
+        maxDepth: Int,
+        seen: MutableMap<String, File>,
+        predicate: (File) -> Boolean = { true }
+    ) {
+        val queue = ArrayDeque<Pair<File, Int>>()
+        queue.add(rootDir to 0)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 1500) {
+            val (dir, depth) = queue.removeFirst()
+            val children = runCatching { dir.listFiles() }.getOrNull() ?: continue
+            for (child in children) {
+                visited++
+                if (child.name.startsWith(".")) continue
+                if (child.isFile) {
+                    if (!isJunkOrHiddenFile(child) && predicate(child)) {
+                        seen.putIfAbsent(canonicalPathOrAbs(child), child)
+                    }
+                } else if (child.isDirectory && depth < maxDepth) {
+                    queue.add(child to (depth + 1))
+                }
+                if (visited >= 1500) break
+            }
+        }
+    }
+
+    private fun queryMediaStoreFiles(ctx: Context, limit: Int): List<File> {
+        val list = ArrayList<File>(minOf(limit, 256))
+        val uri = MediaStore.Files.getContentUri("external")
+        val projection = arrayOf(
+            MediaStore.Files.FileColumns.DATA,
+            MediaStore.Files.FileColumns.SIZE
+        )
+        val selection = "${MediaStore.Files.FileColumns.SIZE} > 0"
+        val sortOrder = "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC"
+        runCatching {
+            ctx.contentResolver.query(uri, projection, selection, null, sortOrder)?.use { cursor ->
+                val dataCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATA)
+                if (dataCol < 0) return@use
+                while (cursor.moveToNext() && list.size < limit) {
+                    val path = cursor.getString(dataCol) ?: continue
+                    val f = File(path)
+                    if (f.exists() && f.isFile && !f.isHidden) {
+                        list.add(f)
+                    }
+                }
+            }
+        }
+        return list
+    }
+
+    private fun queryMediaStoreMatchingFiles(ctx: Context, query: String, limit: Int): List<File> {
+        val list = ArrayList<File>(limit)
+        val uri = MediaStore.Files.getContentUri("external")
+        val projection = arrayOf(MediaStore.Files.FileColumns.DATA)
+        val selection = "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ? AND ${MediaStore.Files.FileColumns.SIZE} > 0"
+        val args = arrayOf("%$query%")
+        val sortOrder = "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC"
+        runCatching {
+            ctx.contentResolver.query(uri, projection, selection, args, sortOrder)?.use { cursor ->
+                val dataCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATA)
+                if (dataCol < 0) return@use
+                while (cursor.moveToNext() && list.size < limit) {
+                    val path = cursor.getString(dataCol) ?: continue
+                    val f = File(path)
+                    if (f.exists() && f.isFile && !isJunkOrHiddenFile(f)) {
+                        list.add(f)
+                    }
+                }
+            }
+        }
+        return list
+    }
+
+    private fun bfsSearchDir(
+        rootDir: File,
+        needle: String,
+        maxDepth: Int,
+        seen: MutableSet<String>,
+        out: MutableList<File>
+    ) {
+        val queue = ArrayDeque<Pair<File, Int>>()
+        queue.add(rootDir to 0)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < SEARCH_MAX_VISITED && out.size < SEARCH_MAX_RESULTS) {
+            val (dir, depth) = queue.removeFirst()
+            val children = runCatching { dir.listFiles() }.getOrNull() ?: continue
+            for (child in children) {
+                visited++
+                if (child.name.startsWith(".")) continue
+                if (child.name.contains(needle, ignoreCase = true) && !isJunkOrHiddenFile(child)) {
+                    val cp = canonicalPathOrAbs(child)
+                    if (seen.add(cp)) {
+                        out.add(child)
+                        if (out.size >= SEARCH_MAX_RESULTS) break
+                    }
+                }
+                if (child.isDirectory && depth < maxDepth) {
+                    queue.add(child to (depth + 1))
+                }
+                if (visited >= SEARCH_MAX_VISITED) break
+            }
+        }
+    }
+
+    private fun isJunkOrHiddenFile(file: File): Boolean {
+        if (file.name.startsWith(".")) return true
+        val pathLower = file.absolutePath.lowercase()
+        return pathLower.contains("/.gmy_trash") ||
+            pathLower.contains("/.gmy_vault") ||
+            pathLower.contains("/.thumbnails") ||
+            pathLower.contains("/cache/") ||
+            pathLower.contains("/android/data/") && pathLower.contains("/cache")
     }
 
     private fun getExposedRoots(ctx: Context, appTitle: String): List<ExposedRoot> {
@@ -322,7 +704,8 @@ class GmyDocumentsProvider : DocumentsProvider() {
                 directory = primaryDir,
                 title = appTitle,
                 summary = null,
-                documentDisplayName = "内部存储"
+                documentId = VIRTUAL_HOME,
+                documentDisplayName = appTitle
             )
         )
 
@@ -349,6 +732,7 @@ class GmyDocumentsProvider : DocumentsProvider() {
                             directory = dir,
                             title = appTitle,
                             summary = desc,
+                            documentId = canonical,
                             documentDisplayName = desc
                         )
                     )
@@ -374,13 +758,15 @@ class GmyDocumentsProvider : DocumentsProvider() {
         return File(canonical)
     }
 
-    private fun findMatchingRoot(file: File): ExposedRoot? {
+    private fun findMatchingRealRoot(file: File): String? {
         val ctx = context ?: return null
         val appTitle = runCatching { ctx.getString(R.string.app_name) }.getOrDefault("GMY文件管理")
         val targetPath = canonicalPathOrAbs(file)
+        val primaryPath = canonicalPathOrAbs(Environment.getExternalStorageDirectory())
+        if (targetPath == primaryPath) return "手机存储"
         return getExposedRoots(ctx, appTitle).firstOrNull {
-            canonicalPathOrAbs(it.directory) == targetPath
-        }
+            it.rootId != PRIMARY_ROOT_ID && canonicalPathOrAbs(it.directory) == targetPath
+        }?.documentDisplayName
     }
 
     private fun notifyParentChanged(parent: File) {
@@ -447,10 +833,53 @@ class GmyDocumentsProvider : DocumentsProvider() {
     }
 
     companion object {
-        private const val PRIMARY_ROOT_ID = "gmy_internal"
+        private const val PRIMARY_ROOT_ID = "gmy_home"
+        private const val VIRTUAL_PREFIX = "gmy_virtual://"
+        private const val VIRTUAL_HOME = "gmy_virtual://home"
+        private const val VIRTUAL_RECENT = "gmy_virtual://recent"
+        private const val VIRTUAL_DOC = "gmy_virtual://doc"
+        private const val VIRTUAL_IMAGE = "gmy_virtual://image"
+        private const val VIRTUAL_VIDEO = "gmy_virtual://video"
+        private const val VIRTUAL_AUDIO = "gmy_virtual://audio"
+        private const val VIRTUAL_ARCHIVE = "gmy_virtual://archive"
+        private const val VIRTUAL_APK = "gmy_virtual://apk"
+        private const val VIRTUAL_QUICK_DOWNLOAD = "gmy_virtual://quick_download"
+        private const val VIRTUAL_QUICK_WEIXIN = "gmy_virtual://quick_weixin"
+        private const val VIRTUAL_QUICK_QQ = "gmy_virtual://quick_qq"
+        private const val VIRTUAL_QUICK_SCREENSHOTS = "gmy_virtual://quick_screenshots"
+        private const val VIRTUAL_QUICK_BLUETOOTH = "gmy_virtual://quick_bluetooth"
+
         private const val SEARCH_MAX_RESULTS = 50
         private const val SEARCH_MAX_VISITED = 4000
         private const val SEARCH_MAX_DEPTH = 6
+
+        private val DIRECT_SCAN_DIRS = listOf(
+            "Documents",
+            "Download",
+            "我的文档",
+            "我的文件",
+            "DCIM/Screenshots"
+        )
+
+        private val DOC_EXTENSIONS = StorageCategory.DOCUMENT.extensions + setOf(
+            "markdown", "log", "wps", "et", "dps", "rtf", "html", "htm",
+            "kt", "java", "py", "c", "cpp", "js", "ts", "sh", "yaml", "yml", "ini", "conf"
+        )
+
+        private val VIRTUAL_FOLDERS = listOf(
+            VirtualFolderSpec(VIRTUAL_RECENT, "最近", R.drawable.ic_cat_tag, "最近修改与使用的文件"),
+            VirtualFolderSpec(VIRTUAL_DOC, "文档", R.drawable.ic_cat_document, "TXT / MD / PDF / Word / Excel / PPT"),
+            VirtualFolderSpec(VIRTUAL_IMAGE, "图片", R.drawable.ic_cat_image, "相册与图片文件"),
+            VirtualFolderSpec(VIRTUAL_VIDEO, "视频", R.drawable.ic_cat_video, "视频文件"),
+            VirtualFolderSpec(VIRTUAL_AUDIO, "音频", R.drawable.ic_cat_audio, "音频与录音"),
+            VirtualFolderSpec(VIRTUAL_ARCHIVE, "压缩包", R.drawable.ic_cat_archive, "ZIP / RAR / 7Z"),
+            VirtualFolderSpec(VIRTUAL_APK, "安装包", R.drawable.ic_cat_apk, "APK 安装包"),
+            VirtualFolderSpec(VIRTUAL_QUICK_DOWNLOAD, "下载", R.drawable.ic_cat_document, "Download 文件夹"),
+            VirtualFolderSpec(VIRTUAL_QUICK_WEIXIN, "微信", R.drawable.ic_cat_document, "微信接收与下载文件"),
+            VirtualFolderSpec(VIRTUAL_QUICK_QQ, "QQ", R.drawable.ic_cat_document, "QQ 接收与下载文件"),
+            VirtualFolderSpec(VIRTUAL_QUICK_SCREENSHOTS, "截屏", R.drawable.ic_cat_image, "屏幕截图"),
+            VirtualFolderSpec(VIRTUAL_QUICK_BLUETOOTH, "蓝牙", R.drawable.ic_cat_document, "蓝牙接收文件")
+        )
 
         private val DEFAULT_ROOT_PROJECTION = arrayOf(
             Root.COLUMN_ROOT_ID,
@@ -470,7 +899,9 @@ class GmyDocumentsProvider : DocumentsProvider() {
             Document.COLUMN_DISPLAY_NAME,
             Document.COLUMN_LAST_MODIFIED,
             Document.COLUMN_FLAGS,
-            Document.COLUMN_SIZE
+            Document.COLUMN_SIZE,
+            Document.COLUMN_ICON,
+            Document.COLUMN_SUMMARY
         )
 
         private val FALLBACK_MIME_TYPES = mapOf(
