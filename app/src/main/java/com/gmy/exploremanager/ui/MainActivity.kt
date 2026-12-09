@@ -846,6 +846,11 @@ fun GmyExploreRootApp(
                                     activeViewingFile = file
                                     navigateTo(GmyRoute.UNIVERSAL_VIEWER)
                                 }
+                            },
+                            onSendViaLocalSend = { items ->
+                                pendingLocalSendFiles = items.map { File(it.path) }
+                                localSendEngineProvider().startDiscovery()
+                                navigateTo(GmyRoute.LOCALSEND_RADAR)
                             }
                         )
                     }

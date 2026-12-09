@@ -1742,6 +1742,10 @@ fun CategoryBrowserScreen(
                 }
             }
 
+            val latestSelectedPaths by rememberUpdatedState(selectedPaths)
+            val latestApplyRectSelection by rememberUpdatedState(applyRectSelectionAt)
+            val latestVisibleCellBounds by rememberUpdatedState(visibleCellBounds)
+
             PullToRefreshBox(
                 state = pullRefreshState,
                 isRefreshing = isRefreshing,
@@ -1761,7 +1765,7 @@ fun CategoryBrowserScreen(
                         listRootCoords = coords
                         listViewportHeightPx = coords.size.height.toFloat()
                     }
-                    .pointerInput(isVisualMediaGrid, flatGridCells, selectedPaths.isNotEmpty()) {
+                    .pointerInput(isVisualMediaGrid) {
                         if (!isVisualMediaGrid) {
                             return@pointerInput
                         }
@@ -1769,16 +1773,29 @@ fun CategoryBrowserScreen(
                         val longPressMs = 280L
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                            val startPath = findGridCellAtPosition(down.position, visibleCellBounds) ?: return@awaitEachGesture
+                            val startPath = findGridCellAtPosition(down.position, latestVisibleCellBounds) ?: return@awaitEachGesture
                             val startPos = down.position
                             val startTime = System.currentTimeMillis()
-                            val baselineSnapshot = selectedPaths
+                            val baselineSnapshot = latestSelectedPaths
                             val wasAlreadySelecting = baselineSnapshot.isNotEmpty()
                             var engaged = false
                             var abortedToNormal = false
 
+                            val deadline = startTime + longPressMs
                             while (!engaged && !abortedToNormal) {
-                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val remaining = deadline - System.currentTimeMillis()
+                                if (remaining <= 0L) {
+                                    engaged = true
+                                    break
+                                }
+                                val event = withTimeoutOrNull(remaining) {
+                                    awaitPointerEvent(PointerEventPass.Initial)
+                                }
+                                if (event == null) {
+                                    // 手指静止按满 longPressMs，立即触发长按多选与框选
+                                    engaged = true
+                                    break
+                                }
                                 val ch = event.changes.firstOrNull { it.id == down.id } ?: break
                                 if (!ch.pressed) {
                                     abortedToNormal = true
@@ -1787,12 +1804,7 @@ fun CategoryBrowserScreen(
                                 val dx = ch.position.x - startPos.x
                                 val dy = ch.position.y - startPos.y
                                 val distSq = dx * dx + dy * dy
-                                val heldMs = System.currentTimeMillis() - startTime
-
-                                if (heldMs >= longPressMs && distSq <= touchSlop * touchSlop * 2f) {
-                                    engaged = true
-                                    ch.consume()
-                                } else if (distSq > touchSlop * touchSlop) {
+                                if (distSq > touchSlop * touchSlop * 2f) {
                                     // 已处于多选模式下：横向/斜向划过直接秒进矩形框选；纯竖向滑动保留正常列表滚动！
                                     if (wasAlreadySelecting && abs(dx) >= abs(dy) * 0.65f) {
                                         engaged = true
@@ -1807,7 +1819,13 @@ fun CategoryBrowserScreen(
 
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             rectDragAnchorPath = startPath
-                            rectDragBaseline = if (startPath in baselineSnapshot) baselineSnapshot else baselineSnapshot + startPath
+                            rectDragBaseline = if (!wasAlreadySelecting) {
+                                setOf(startPath)
+                            } else if (startPath in baselineSnapshot) {
+                                baselineSnapshot
+                            } else {
+                                baselineSnapshot + startPath
+                            }
                             rectDragPointerPos = startPos
                             rectDragActive = true
                             selectedPaths = rectDragBaseline
@@ -1822,13 +1840,13 @@ fun CategoryBrowserScreen(
                                     }
                                     ch.consume()
                                     rectDragPointerPos = ch.position
-                                    applyRectSelectionAt(ch.position)
+                                    latestApplyRectSelection(ch.position)
                                 }
                             } finally {
                                 rectDragActive = false
                                 rectDragPointerPos = null
                                 rectDragAnchorPath = null
-                                rectSuppressTapUntilMs = System.currentTimeMillis() + 220L
+                                rectSuppressTapUntilMs = System.currentTimeMillis() + 300L
                             }
                         }
                     }

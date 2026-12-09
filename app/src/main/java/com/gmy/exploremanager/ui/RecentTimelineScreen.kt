@@ -2,15 +2,24 @@ package com.gmy.exploremanager.ui
 
 import com.gmy.exploremanager.R
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Environment
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -21,18 +30,25 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.crossfade
+import com.gmy.exploremanager.BuildConfig
 import com.gmy.exploremanager.core.model.FileItem
 import com.gmy.exploremanager.core.model.StorageCategory
+import com.gmy.exploremanager.feature.explorer.ClipboardOperation
+import com.gmy.exploremanager.feature.explorer.GmyGlobalFileClipboard
 import com.gmy.exploremanager.ui.theme.GmyAppSettings
 import com.gmy.exploremanager.ui.theme.GmyColors
 import kotlinx.coroutines.Dispatchers
@@ -71,12 +87,18 @@ data class TimelineSourceCluster(
 fun RecentTimelineScreen(
     groups: List<TimelineDayGroup> = emptyList(),
     onSearchClick: () -> Unit,
-    onOpenFile: (FileItem) -> Unit
+    onOpenFile: (FileItem) -> Unit,
+    onSendViaLocalSend: (List<FileItem>) -> Unit = {}
 ) {
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val expandedClusters = remember { mutableStateMapOf<String, Boolean>() }
     var localFallbackGroups by remember { mutableStateOf<List<TimelineDayGroup>>(emptyList()) }
     var filterQuery by remember { mutableStateOf("") }
     var showSearchBarInput by remember { mutableStateOf(false) }
+    var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var deletedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
 
     // 仅当外部尚未预加载完成时，才在后台协程执行一次轻量扫描
     LaunchedEffect(groups.isEmpty()) {
@@ -87,148 +109,360 @@ fun RecentTimelineScreen(
         }
     }
 
-    val displayGroups = remember(groups, localFallbackGroups, filterQuery) {
+    val displayGroups = remember(groups, localFallbackGroups, filterQuery, deletedPaths) {
         val base = if (groups.isNotEmpty()) groups else localFallbackGroups
-        if (filterQuery.isBlank()) base
-        else base.mapNotNull { day ->
+        base.mapNotNull { day ->
             val filteredClusters = day.clusters.mapNotNull { cluster ->
-                val matched = cluster.files.filter { it.name.contains(filterQuery, ignoreCase = true) }
+                val matched = cluster.files.filter { item ->
+                    item.path !in deletedPaths &&
+                        (filterQuery.isBlank() || item.name.contains(filterQuery, ignoreCase = true))
+                }
                 if (matched.isEmpty()) null else cluster.copy(files = matched)
             }
             if (filteredClusters.isEmpty()) null else day.copy(clusters = filteredClusters)
         }
     }
 
+    val allVisibleFiles = remember(displayGroups) {
+        displayGroups.flatMap { d -> d.clusters.flatMap { it.files } }.distinctBy { it.path }
+    }
+    val selectedItems = remember(allVisibleFiles, selectedPaths) {
+        allVisibleFiles.filter { it.path in selectedPaths }
+    }
+    val inSelectMode = selectedPaths.isNotEmpty()
+
+    BackHandler(enabled = inSelectMode) {
+        selectedPaths = emptySet()
+    }
+
+    fun toggleSelect(file: FileItem) {
+        selectedPaths = if (file.path in selectedPaths) {
+            selectedPaths - file.path
+        } else {
+            selectedPaths + file.path
+        }
+    }
+
     val lineColor = Color(0xFF2C2C30)
 
-    LazyColumn(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(GmyColors.AmoledBlack)
-            .padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(0.dp)
     ) {
-        // 1. 顶部 #141416 圆角胶囊搜索栏
-        item(key = "top_search_bar", contentType = "search_bar") {
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Surface(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(44.dp)
-                        .clip(RoundedCornerShape(22.dp))
-                        .clickable {
-                            showSearchBarInput = !showSearchBarInput
-                            onSearchClick()
-                        },
-                    color = GmyColors.SurfaceDark
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Default.Search, contentDescription = null, tint = GmyColors.TextSecondary)
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = if (filterQuery.isEmpty()) "搜索" else "正在筛选: $filterQuery",
-                            color = if (filterQuery.isEmpty()) GmyColors.TextSecondary else GmyColors.AmberGold,
-                            fontSize = 15.sp
-                        )
-                    }
-                }
-                IconButton(onClick = { showSearchBarInput = !showSearchBarInput }) {
-                    Icon(Icons.Default.MoreVert, contentDescription = "更多", tint = GmyColors.TextPrimary)
-                }
-            }
-
-            if (showSearchBarInput) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp),
+            contentPadding = PaddingValues(bottom = if (inSelectMode) 88.dp else 12.dp),
+            verticalArrangement = Arrangement.spacedBy(0.dp)
+        ) {
+            // 1. 顶部操作栏（多选模式下展示已选数与全选；普通模式下展示搜索胶囊）
+            item(key = "top_search_bar", contentType = "search_bar") {
                 Spacer(modifier = Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = filterQuery,
-                    onValueChange = { filterQuery = it },
-                    placeholder = { Text("筛选最近 30 天内的截图、照片或文档...", color = GmyColors.TextSecondary, fontSize = 13.sp) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    trailingIcon = {
-                        if (filterQuery.isNotEmpty()) {
-                            IconButton(onClick = { filterQuery = "" }) {
-                                Icon(Icons.Default.Clear, contentDescription = "清空", tint = GmyColors.TextPrimary)
+                if (inSelectMode) {
+                    val allSelected = allVisibleFiles.isNotEmpty() && selectedPaths.size >= allVisibleFiles.size
+                    Surface(
+                        color = GmyColors.SurfaceDark,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(onClick = { selectedPaths = emptySet() }) {
+                                    Icon(Icons.Default.Close, contentDescription = "取消选择", tint = GmyColors.TextPrimary)
+                                }
+                                Text(
+                                    text = "已选 ${selectedPaths.size} 项",
+                                    color = GmyColors.TextPrimary,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    selectedPaths = if (allSelected) emptySet()
+                                    else allVisibleFiles.map { it.path }.toSet()
+                                }
+                            ) {
+                                Text(
+                                    text = if (allSelected) "取消全选" else "全选",
+                                    color = GmyColors.AmberGold,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
                         }
                     }
-                )
-            }
-            Spacer(modifier = Modifier.height(14.dp))
-        }
-
-        // 2. 扁平化时间轴流：日期节点头与每个同源聚合簇作为独立 LazyColumn Item，彻底消除大节点卡顿
-        displayGroups.forEach { dayGroup ->
-            item(
-                key = "day_header_${dayGroup.dateLabel}",
-                contentType = "day_header"
-            ) {
-                val nodeColor = if (dayGroup.isToday) Color.White else GmyColors.TextSecondary
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .drawBehind {
-                            val centerX = 14.dp.toPx()
-                            val circleY = 13.dp.toPx()
-                            // 竖向时间线（从圆环底部向下延伸）
-                            drawLine(
-                                color = lineColor,
-                                start = Offset(centerX, circleY + 7.dp.toPx()),
-                                end = Offset(centerX, size.height),
-                                strokeWidth = 2.dp.toPx()
-                            )
-                            // 日期节点外环
-                            drawCircle(
-                                color = nodeColor,
-                                radius = 6.dp.toPx(),
-                                center = Offset(centerX, circleY),
-                                style = Stroke(width = if (dayGroup.isToday) 3.2.dp.toPx() else 2.4.dp.toPx())
-                            )
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .clip(RoundedCornerShape(22.dp))
+                                .clickable {
+                                    showSearchBarInput = !showSearchBarInput
+                                    onSearchClick()
+                                },
+                            color = GmyColors.SurfaceDark
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.Search, contentDescription = null, tint = GmyColors.TextSecondary)
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = if (filterQuery.isEmpty()) "搜索" else "正在筛选: $filterQuery",
+                                    color = if (filterQuery.isEmpty()) GmyColors.TextSecondary else GmyColors.AmberGold,
+                                    fontSize = 15.sp
+                                )
+                            }
                         }
-                        .padding(start = 34.dp, bottom = 10.dp)
+                        IconButton(onClick = { showSearchBarInput = !showSearchBarInput }) {
+                            Icon(Icons.Default.MoreVert, contentDescription = "更多", tint = GmyColors.TextPrimary)
+                        }
+                    }
+                }
+
+                if (!inSelectMode && showSearchBarInput) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = filterQuery,
+                        onValueChange = { filterQuery = it },
+                        placeholder = { Text("筛选最近 30 天内的截图、照片或文档...", color = GmyColors.TextSecondary, fontSize = 13.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        trailingIcon = {
+                            if (filterQuery.isNotEmpty()) {
+                                IconButton(onClick = { filterQuery = "" }) {
+                                    Icon(Icons.Default.Clear, contentDescription = "清空", tint = GmyColors.TextPrimary)
+                                }
+                            }
+                        }
+                    )
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+            }
+
+            // 2. 扁平化时间轴流：日期节点头与每个同源聚合簇作为独立 LazyColumn Item，彻底消除大节点卡顿
+            displayGroups.forEach { dayGroup ->
+                item(
+                    key = "day_header_${dayGroup.dateLabel}",
+                    contentType = "day_header"
                 ) {
-                    Text(
-                        text = dayGroup.dateLabel,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = GmyColors.TextPrimary
+                    val nodeColor = if (dayGroup.isToday) Color.White else GmyColors.TextSecondary
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .drawBehind {
+                                val centerX = 14.dp.toPx()
+                                val circleY = 13.dp.toPx()
+                                // 竖向时间线（从圆环底部向下延伸）
+                                drawLine(
+                                    color = lineColor,
+                                    start = Offset(centerX, circleY + 7.dp.toPx()),
+                                    end = Offset(centerX, size.height),
+                                    strokeWidth = 2.dp.toPx()
+                                )
+                                // 日期节点外环
+                                drawCircle(
+                                    color = nodeColor,
+                                    radius = 6.dp.toPx(),
+                                    center = Offset(centerX, circleY),
+                                    style = Stroke(width = if (dayGroup.isToday) 3.2.dp.toPx() else 2.4.dp.toPx())
+                                )
+                            }
+                            .padding(start = 34.dp, bottom = 10.dp)
+                    ) {
+                        Text(
+                            text = dayGroup.dateLabel,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = GmyColors.TextPrimary
+                        )
+                    }
+                }
+
+                items(
+                    items = dayGroup.clusters,
+                    key = { it.id },
+                    contentType = { if (it.isPhotoGrid) "photo_cluster" else "doc_cluster" }
+                ) { cluster ->
+                    val isExpanded = expandedClusters[cluster.id] == true
+                    TimelineClusterBlock(
+                        cluster = cluster,
+                        isExpanded = isExpanded,
+                        lineColor = lineColor,
+                        selectedPaths = selectedPaths,
+                        inSelectMode = inSelectMode,
+                        onToggleExpand = { expandedClusters[cluster.id] = !isExpanded },
+                        onOpenFile = { file ->
+                            if (inSelectMode) toggleSelect(file) else onOpenFile(file)
+                        },
+                        onLongClickFile = { file ->
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            toggleSelect(file)
+                        }
                     )
                 }
             }
+        }
 
-            items(
-                items = dayGroup.clusters,
-                key = { it.id },
-                contentType = { if (it.isPhotoGrid) "photo_cluster" else "doc_cluster" }
-            ) { cluster ->
-                val isExpanded = expandedClusters[cluster.id] == true
-                TimelineClusterBlock(
-                    cluster = cluster,
-                    isExpanded = isExpanded,
-                    lineColor = lineColor,
-                    onToggleExpand = { expandedClusters[cluster.id] = !isExpanded },
-                    onOpenFile = onOpenFile
-                )
+        // 多选底部操作栏（快传 / 分享 / 复制 / 删除）
+        if (inSelectMode) {
+            Surface(
+                color = Color(0xFF1C1C20),
+                tonalElevation = 8.dp,
+                shadowElevation = 12.dp,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TimelineActionButton(
+                        icon = Icons.AutoMirrored.Filled.Send,
+                        label = "快传",
+                        tint = GmyColors.AmberGold
+                    ) {
+                        val toSend = selectedItems
+                        selectedPaths = emptySet()
+                        onSendViaLocalSend(toSend)
+                    }
+                    TimelineActionButton(
+                        icon = Icons.Default.Share,
+                        label = "分享",
+                        tint = GmyColors.TextPrimary
+                    ) {
+                        val uris = selectedItems.mapNotNull { item ->
+                            runCatching {
+                                FileProvider.getUriForFile(context, BuildConfig.FILE_PROVIDER_AUTHORITY, File(item.path))
+                            }.getOrNull()
+                        }
+                        if (uris.isEmpty()) {
+                            Toast.makeText(context, "未找到可分享的文件", Toast.LENGTH_SHORT).show()
+                        } else {
+                            val shareIntent = if (uris.size == 1) {
+                                Intent(Intent.ACTION_SEND).apply {
+                                    type = "*/*"
+                                    putExtra(Intent.EXTRA_STREAM, uris.first())
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                            } else {
+                                Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                                    type = "*/*"
+                                    putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                            }
+                            context.startActivity(Intent.createChooser(shareIntent, "分享 ${uris.size} 个文件"))
+                        }
+                    }
+                    TimelineActionButton(
+                        icon = Icons.Default.ContentCopy,
+                        label = "复制",
+                        tint = GmyColors.TextPrimary
+                    ) {
+                        val paths = selectedItems.map { it.path }
+                        GmyGlobalFileClipboard.set(paths, ClipboardOperation.COPY)
+                        selectedPaths = emptySet()
+                        Toast.makeText(context, "已复制 ${paths.size} 个文件，可在手机存储中粘贴", Toast.LENGTH_SHORT).show()
+                    }
+                    TimelineActionButton(
+                        icon = Icons.Default.Delete,
+                        label = "删除",
+                        tint = Color(0xFFEF4444)
+                    ) {
+                        showDeleteConfirm = true
+                    }
+                }
             }
         }
     }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            title = { Text("确认删除") },
+            text = { Text("确定要删除选中的 ${selectedItems.size} 个文件吗？") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        var count = 0
+                        val removed = HashSet<String>()
+                        selectedItems.forEach { item ->
+                            val f = File(item.path)
+                            if (!f.exists() || f.delete()) {
+                                removed.add(item.path)
+                                count++
+                            }
+                        }
+                        deletedPaths = deletedPaths + removed
+                        selectedPaths = emptySet()
+                        showDeleteConfirm = false
+                        Toast.makeText(context, "已删除 $count 个文件", Toast.LENGTH_SHORT).show()
+                    }
+                ) {
+                    Text("删除", color = Color(0xFFEF4444))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
 }
 
+@Composable
+private fun TimelineActionButton(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Icon(imageVector = icon, contentDescription = label, tint = tint, modifier = Modifier.size(22.dp))
+        Text(text = label, color = tint, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TimelineClusterBlock(
     cluster: TimelineSourceCluster,
     isExpanded: Boolean,
     lineColor: Color,
+    selectedPaths: Set<String>,
+    inSelectMode: Boolean,
     onToggleExpand: () -> Unit,
-    onOpenFile: (FileItem) -> Unit
+    onOpenFile: (FileItem) -> Unit,
+    onLongClickFile: (FileItem) -> Unit
 ) {
     val context = LocalContext.current
 
@@ -294,13 +528,17 @@ private fun TimelineClusterBlock(
                                     .crossfade(false)
                                     .build()
                             }
+                            val isSelected = fileItem.path in selectedPaths
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .aspectRatio(1f)
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(GmyColors.SurfaceElevated)
-                                    .clickable { onOpenFile(fileItem) }
+                                    .combinedClickable(
+                                        onClick = { onOpenFile(fileItem) },
+                                        onLongClick = { onLongClickFile(fileItem) }
+                                    )
                             ) {
                                 AsyncImage(
                                     model = thumbRequest,
@@ -308,6 +546,13 @@ private fun TimelineClusterBlock(
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
                                 )
+                                if (isSelected) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(Color.Black.copy(alpha = 0.32f))
+                                    )
+                                }
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.BottomStart)
@@ -322,6 +567,34 @@ private fun TimelineClusterBlock(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                }
+                                if (inSelectMode) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(4.dp)
+                                            .size(18.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (isSelected) GmyColors.AmberGold
+                                                else Color.Black.copy(alpha = 0.45f)
+                                            )
+                                            .border(
+                                                width = 1.2.dp,
+                                                color = if (isSelected) GmyColors.AmberGold else Color.White.copy(alpha = 0.85f),
+                                                shape = CircleShape
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (isSelected) {
+                                            Icon(
+                                                imageVector = Icons.Default.Check,
+                                                contentDescription = "已选",
+                                                tint = Color.Black,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -346,7 +619,13 @@ private fun TimelineClusterBlock(
             }
         } else {
             cluster.files.take(if (isExpanded) 50 else 6).forEach { docFile ->
-                TimelineDocumentRow(file = docFile, onClick = { onOpenFile(docFile) })
+                TimelineDocumentRow(
+                    file = docFile,
+                    isSelected = docFile.path in selectedPaths,
+                    inSelectMode = inSelectMode,
+                    onClick = { onOpenFile(docFile) },
+                    onLongClick = { onLongClickFile(docFile) }
+                )
             }
             if (cluster.files.size > 6) {
                 val extraDocCount = cluster.files.size - 6
@@ -473,14 +752,22 @@ fun scanRecent30DaysTimelineGroups(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun TimelineDocumentRow(file: FileItem, onClick: () -> Unit) {
+fun TimelineDocumentRow(
+    file: FileItem,
+    isSelected: Boolean = false,
+    inSelectMode: Boolean = false,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit = {}
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .clickable { onClick() }
-            .padding(vertical = 8.dp),
+            .background(if (isSelected) GmyColors.AmberGoldDim else Color.Transparent)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(horizontal = 6.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -500,6 +787,29 @@ fun TimelineDocumentRow(file: FileItem, onClick: () -> Unit) {
                 color = GmyColors.TextSecondary,
                 fontSize = 12.sp
             )
+        }
+        if (inSelectMode) {
+            Box(
+                modifier = Modifier
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(if (isSelected) GmyColors.AmberGold else Color.Transparent)
+                    .border(
+                        width = 1.5.dp,
+                        color = if (isSelected) GmyColors.AmberGold else GmyColors.TextSecondary,
+                        shape = CircleShape
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (isSelected) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = "已选",
+                        tint = Color.Black,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
+            }
         }
     }
 }
