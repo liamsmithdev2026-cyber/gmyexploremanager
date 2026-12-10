@@ -13,6 +13,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.location.LocationManager
+import android.media.MediaScannerConnection
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -57,6 +59,7 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.DatagramPacket
@@ -258,6 +261,9 @@ class LocalSendProtocolEngine(context: Context) {
     @Volatile
     private var sharedWebFiles: List<File> = emptyList()
 
+    @Volatile
+    private var connectedHotspotSubnetPrefix: String? = null
+
     val selfDeviceInfo: LocalSendDeviceInfo
         get() = LocalSendDeviceInfo(
             alias = _deviceAlias.value,
@@ -311,6 +317,15 @@ class LocalSendProtocolEngine(context: Context) {
                 .writeTimeout(timeoutSec, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
                 .build()
+        }
+    }
+
+    private fun evictAllHttpPools() {
+        runCatching { sharedConnectionPool.evictAll() }
+        runCatching { sharedProbeHttpsClient.connectionPool.evictAll() }
+        runCatching { sharedProbeHttpClient.connectionPool.evictAll() }
+        httpsClientCache.values.forEach { client ->
+            runCatching { client.connectionPool.evictAll() }
         }
     }
 
@@ -455,7 +470,7 @@ class LocalSendProtocolEngine(context: Context) {
                     scope.launch {
                         delay(450L)
                         refreshNetworkInterfaces()
-                        if (isGlobalListeningActive) {
+                        if (isGlobalListeningActive && !isTransferInProgress()) {
                             restartUdpDiscoveryOnly()
                             scanLocalSubnetFallback()
                         }
@@ -466,8 +481,25 @@ class LocalSendProtocolEngine(context: Context) {
                     scope.launch {
                         delay(250L)
                         refreshNetworkInterfaces()
-                        val gw = linkProperties.routes.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }?.gateway?.hostAddress
-                        if (!gw.isNullOrBlank() && isPrivateLanIpv4(gw)) {
+                        if (isTransferInProgress()) return@launch
+                        val candidates = LinkedHashSet<String>()
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            linkProperties.dhcpServerAddress?.hostAddress
+                                ?.takeIf { isPrivateLanIpv4(it) && !isVpnFakeIp(it) }
+                                ?.let { candidates.add(it) }
+                        }
+                        linkProperties.routes
+                            .mapNotNull { (it.gateway as? Inet4Address)?.hostAddress }
+                            .filter { it != "0.0.0.0" && isPrivateLanIpv4(it) && !isVpnFakeIp(it) }
+                            .forEach { candidates.add(it) }
+                        linkProperties.linkAddresses
+                            .mapNotNull { it.address as? Inet4Address }
+                            .mapNotNull { it.hostAddress }
+                            .filter { isPrivateLanIpv4(it) && !isVpnFakeIp(it) }
+                            .forEach { selfIp ->
+                                candidates.add("${selfIp.substringBeforeLast('.')}.1")
+                            }
+                        candidates.forEach { gw ->
                             probeAddressSuspend(gw, LocalSendProtocol.DEFAULT_PORT, "https", allowHttpFallback = true)
                         }
                     }
@@ -507,21 +539,45 @@ class LocalSendProtocolEngine(context: Context) {
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     runCatching { cm.bindProcessToNetwork(network) }
+                    evictAllHttpPools()
                     _connectedHotspotSsid.value = cleanSsid
                     _hotspotClientStatus.value = "已连入热点「$cleanSsid」，正在自动搜索发送方设备..."
                     scope.launch {
                         delay(400L)
                         refreshNetworkInterfaces()
                         val lp = runCatching { cm.getLinkProperties(network) }.getOrNull()
-                        val gwIp = lp?.routes?.firstOrNull { it.gateway is Inet4Address }?.gateway?.hostAddress
-                        val candidateGateways = listOfNotNull(gwIp, "192.168.49.1", "192.168.43.1", getWifiGatewayIpv4()).distinct()
-                        val probeResults = candidateGateways.map { ip ->
-                            async { probeAddressSuspend(ip, LocalSendProtocol.DEFAULT_PORT, "https", allowHttpFallback = true) }
+                        val candidates = LinkedHashSet<String>()
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            lp?.dhcpServerAddress?.hostAddress
+                                ?.takeIf { isPrivateLanIpv4(it) && !isVpnFakeIp(it) }
+                                ?.let { candidates.add(it) }
+                        }
+                        lp?.routes
+                            ?.mapNotNull { (it.gateway as? Inet4Address)?.hostAddress }
+                            ?.filter { it != "0.0.0.0" && isPrivateLanIpv4(it) && !isVpnFakeIp(it) }
+                            ?.forEach { candidates.add(it) }
+                        val clientIpv4 = lp?.linkAddresses
+                            ?.mapNotNull { it.address as? Inet4Address }
+                            ?.mapNotNull { it.hostAddress }
+                            ?.firstOrNull { isPrivateLanIpv4(it) && !isVpnFakeIp(it) }
+                        if (!clientIpv4.isNullOrBlank()) {
+                            val prefix = clientIpv4.substringBeforeLast('.')
+                            connectedHotspotSubnetPrefix = prefix
+                            candidates.add("$prefix.1")
+                        }
+                        candidates.add("192.168.49.1")
+                        candidates.add("192.168.43.1")
+                        getWifiGatewayIpv4()?.takeIf { isPrivateLanIpv4(it) && !isVpnFakeIp(it) }?.let { candidates.add(it) }
+
+                        val candidatePorts = listOf(LocalSendProtocol.DEFAULT_PORT, _activeServerPort.value).distinct()
+                        val probeResults = candidates.flatMap { ip ->
+                            candidatePorts.map { port ->
+                                async { probeAddressSuspend(ip, port, "https", allowHttpFallback = true) }
+                            }
                         }
                         probeResults.forEach { it.await() }
                         restartUdpDiscoveryOnly()
-                        // 若网关直接响应，说明已发现热点主机，无需全网段扫盘抢占 Wi-Fi 信道
-                        val discoveredOnHotspot = candidateGateways.any { gw ->
+                        val discoveredOnHotspot = candidates.any { gw ->
                             _discoveredPeers.value.values.any { it.ipAddress == gw }
                         }
                         if (!discoveredOnHotspot && !isTransferInProgress()) {
@@ -531,6 +587,7 @@ class LocalSendProtocolEngine(context: Context) {
                 }
 
                 override fun onUnavailable() {
+                    connectedHotspotSubnetPrefix = null
                     _connectedHotspotSsid.value = null
                     _hotspotClientStatus.value = "未能自动连入热点「$cleanSsid」，可手动在系统 WLAN 中连接"
                 }
@@ -541,6 +598,8 @@ class LocalSendProtocolEngine(context: Context) {
                             cm.bindProcessToNetwork(null)
                         }
                     }
+                    evictAllHttpPools()
+                    connectedHotspotSubnetPrefix = null
                     _connectedHotspotSsid.value = null
                     _hotspotClientStatus.value = "与热点「$cleanSsid」的连接已断开"
                 }
@@ -559,6 +618,8 @@ class LocalSendProtocolEngine(context: Context) {
             runCatching { cm?.unregisterNetworkCallback(cb) }
         }
         clientHotspotCallback = null
+        evictAllHttpPools()
+        connectedHotspotSubnetPrefix = null
         _connectedHotspotSsid.value = null
         _hotspotClientStatus.value = null
     }
@@ -697,8 +758,9 @@ class LocalSendProtocolEngine(context: Context) {
                     ?.hostAddress ?: continue
                 val label = when {
                     nif.name.startsWith("wlan") -> "Wi-Fi (${nif.name})"
-                    nif.name.startsWith("ap") || nif.name.startsWith("swlan") -> "热点 (${nif.name})"
-                    nif.name.startsWith("tun") || nif.name.startsWith("ppp") -> "VPN (${nif.name})"
+                    nif.name.startsWith("ap") || nif.name.startsWith("swlan") ||
+                        nif.name.startsWith("softap") || nif.name.startsWith("sap") -> "热点 (${nif.name})"
+                    isVpnInterface(nif) -> "VPN (${nif.name})"
                     else -> nif.name
                 }
                 options.add(NetworkInterfaceOption(nif.name, "$label · $ipv4", ipv4))
@@ -707,20 +769,61 @@ class LocalSendProtocolEngine(context: Context) {
         _availableInterfaces.value = options
     }
 
-    private fun findHotspotIpv4(): String? {
+    private fun isVpnInterface(nif: NetworkInterface): Boolean {
+        val name = nif.name.lowercase()
+        return name.startsWith("tun") || name.startsWith("ppp") || name.startsWith("wg") ||
+            name.startsWith("utun") || name.startsWith("clash")
+    }
+
+    private fun isVpnFakeIp(ip: String): Boolean =
+        ip.startsWith("198.18.") || ip.startsWith("198.19.")
+
+    fun isVpnActive(): Boolean {
+        return runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().any { nif ->
+                nif.isUp && !nif.isLoopback && isVpnInterface(nif)
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun snapshotActiveLanIps(): Set<String> {
         return runCatching {
             NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-                .filter { it.isUp && !it.isLoopback }
+                .filter { it.isUp && !it.isLoopback && !isVpnInterface(it) }
+                .flatMap { it.interfaceAddresses }
+                .mapNotNull { (it.address as? Inet4Address)?.hostAddress }
+                .filter { isPrivateLanIpv4(it) && !isVpnFakeIp(it) }
+                .toSet()
+        }.getOrDefault(emptySet())
+    }
+
+    private fun findHotspotIpv4(preExistingIps: Set<String> = emptySet()): String? {
+        return runCatching {
+            val activeNifs = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                .filter { it.isUp && !it.isLoopback && !isVpnInterface(it) }
+
+            if (preExistingIps.isNotEmpty()) {
+                for (nif in activeNifs) {
+                    val newIp = nif.interfaceAddresses
+                        .mapNotNull { (it.address as? Inet4Address)?.hostAddress }
+                        .firstOrNull { ip ->
+                            isPrivateLanIpv4(ip) && !isVpnFakeIp(ip) && ip !in preExistingIps
+                        }
+                    if (newIp != null) return@runCatching newIp
+                }
+            }
+
+            activeNifs
                 .firstOrNull { nif ->
                     val name = nif.name.lowercase()
                     val addr = nif.interfaceAddresses.mapNotNull { it.address as? Inet4Address }.firstOrNull()?.hostAddress ?: ""
-                    name.startsWith("ap") || name.startsWith("swlan") || name == "wlan1" ||
+                    name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("softap") ||
+                        name.startsWith("sap") || name.startsWith("p2p") || name == "wlan1" || name == "wlan2" ||
                         addr.startsWith("192.168.43.") || addr.startsWith("192.168.49.")
                 }
                 ?.interfaceAddresses
-                ?.mapNotNull { it.address as? Inet4Address }
-                ?.firstOrNull()
-                ?.hostAddress
+                ?.mapNotNull { (it.address as? Inet4Address)?.hostAddress }
+                ?.firstOrNull { isPrivateLanIpv4(it) && !isVpnFakeIp(it) }
         }.getOrNull()
     }
 
@@ -730,9 +833,18 @@ class LocalSendProtocolEngine(context: Context) {
             findHotspotIpv4()?.let { return it }
         }
         return _availableInterfaces.value
-            .firstOrNull { it.interfaceName.startsWith("wlan") || it.interfaceName.startsWith("eth") || it.interfaceName.startsWith("ap") || it.interfaceName.startsWith("swlan") }
+            .firstOrNull { opt ->
+                opt.interfaceName != "AUTO" &&
+                    !isVpnFakeIp(opt.ipv4Address) &&
+                    !opt.displayLabel.startsWith("VPN") &&
+                    (opt.interfaceName.startsWith("wlan") || opt.interfaceName.startsWith("eth") ||
+                        opt.interfaceName.startsWith("ap") || opt.interfaceName.startsWith("swlan") ||
+                        opt.interfaceName.startsWith("softap") || opt.interfaceName.startsWith("sap"))
+            }
             ?.ipv4Address
-            ?: _availableInterfaces.value.firstOrNull { it.interfaceName != "AUTO" }?.ipv4Address
+            ?: _availableInterfaces.value.firstOrNull {
+                it.interfaceName != "AUTO" && !isVpnFakeIp(it.ipv4Address) && !it.displayLabel.startsWith("VPN")
+            }?.ipv4Address
             ?: "127.0.0.1"
     }
 
@@ -747,7 +859,12 @@ class LocalSendProtocolEngine(context: Context) {
             result.add("电脑连此手机热点时打开" to "http://$hotspotIp:$port")
         }
         _availableInterfaces.value.forEach { opt ->
-            if (opt.interfaceName != "AUTO" && opt.ipv4Address.isNotBlank() && opt.ipv4Address != hotspotIp) {
+            if (opt.interfaceName != "AUTO" &&
+                opt.ipv4Address.isNotBlank() &&
+                opt.ipv4Address != hotspotIp &&
+                !isVpnFakeIp(opt.ipv4Address) &&
+                !opt.displayLabel.startsWith("VPN")
+            ) {
                 val label = if (opt.interfaceName.startsWith("wlan")) "电脑同连路由 Wi-Fi 时打开" else "${opt.interfaceName} 网络打开"
                 result.add(label to "http://${opt.ipv4Address}:$port")
             }
@@ -772,9 +889,30 @@ class LocalSendProtocolEngine(context: Context) {
             _hotspotState.value = HotspotShareState(errorMessage = "当前设备不支持临时热点模块")
             return
         }
+        if (!wifiManager.isWifiEnabled) {
+            _hotspotState.value = HotspotShareState(
+                errorMessage = "请先打开手机 Wi-Fi 开关后再创建临时热点"
+            )
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            if (lm != null && !lm.isLocationEnabled) {
+                _hotspotState.value = HotspotShareState(
+                    errorMessage = "系统要求开启「位置信息 (GPS)」开关才能创建本地临时热点，请下拉控制中心开启后重试"
+                )
+                return
+            }
+        }
 
         _hotspotState.value = HotspotShareState(isStarting = true)
-        startDiscovery()
+        if (_selectedInterfaceName.value != "AUTO") {
+            _selectedInterfaceName.value = "AUTO"
+            restartServer()
+        } else {
+            startDiscovery()
+        }
+        val preHotspotIps = snapshotActiveLanIps()
         val portalUrlPlaceholder = startOrReuseWebPortalServer(filesToShare)
         val portalPort = _webPortalPort.value
 
@@ -819,10 +957,10 @@ class LocalSendProtocolEngine(context: Context) {
 
                     scope.launch {
                         var apIp: String? = null
-                        repeat(12) {
-                            apIp = findHotspotIpv4()
+                        repeat(20) {
+                            apIp = findHotspotIpv4(preHotspotIps)
                             if (!apIp.isNullOrBlank()) return@repeat
-                            delay(350L)
+                            delay(300L)
                         }
                         val resolvedIp = apIp ?: getPrimaryLanIpv4(preferHotspot = true)
                         val resolvedPortalUrl = "http://$resolvedIp:$portalPort"
@@ -832,6 +970,7 @@ class LocalSendProtocolEngine(context: Context) {
                             portalPort = portalPort,
                             portalUrl = resolvedPortalUrl
                         )
+                        evictAllHttpPools()
                         updateTransferLocks()
                         refreshNetworkInterfaces()
                         restartUdpDiscoveryOnly()
@@ -891,6 +1030,19 @@ class LocalSendProtocolEngine(context: Context) {
             _hotspotState.value = HotspotShareState(
                 errorMessage = "无法开启临时热点: ${e.message ?: "权限不足，请允许位置与附近设备权限"}"
             )
+        }
+    }
+
+    fun rescanHotspotPeersNow() {
+        val ip = _hotspotState.value.hotspotIp
+        if (_hotspotState.value.isActive && isPrivateLanIpv4(ip)) {
+            scope.launch {
+                scanHotspotSubnetOnly(hotspotIp = ip, fullScan = true)
+            }
+        } else {
+            scope.launch {
+                scanLocalSubnetFallback()
+            }
         }
     }
 
@@ -1146,6 +1298,9 @@ class LocalSendProtocolEngine(context: Context) {
                                 if (_saveToHistoryEnabled.value) {
                                     _transferHistory.value = listOf(record) + _transferHistory.value
                                 }
+                                runCatching {
+                                    MediaScannerConnection.scanFile(appContext, arrayOf(record.filePath), null, null)
+                                }
                             },
                             receivePinProvider = { _receivePinCode.value },
                             saveDirProvider = { _receiveSaveDir.value },
@@ -1322,6 +1477,9 @@ class LocalSendProtocolEngine(context: Context) {
                         _recentWebUploads.value = listOf(rec) + _recentWebUploads.value.take(29)
                         if (_saveToHistoryEnabled.value) {
                             _transferHistory.value = listOf(rec) + _transferHistory.value
+                        }
+                        runCatching {
+                            MediaScannerConnection.scanFile(appContext, arrayOf(savedFile.absolutePath), null, null)
                         }
                         _activeTransfer.value = TransferTaskProgress(
                             sessionId = rec.id,
@@ -1978,18 +2136,18 @@ class LocalSendProtocolEngine(context: Context) {
                     statusText = "正在通知 ${peer.alias} 准备接收 (${resolvedPayloads.size} 项)..."
                 )
 
-                val fileById = LinkedHashMap<String, Pair<File, String>>()
+                val fileById = LinkedHashMap<String, Triple<File, String, Long>>()
                 val fileDtos = LinkedHashMap<String, IncomingFileDto>()
                 resolvedPayloads.forEach { (physicalFile, protocolRelativeName) ->
                     val id = UUID.randomUUID().toString()
                     val fileSize = physicalFile.length()
-                    fileById[id] = physicalFile to protocolRelativeName
+                    fileById[id] = Triple(physicalFile, protocolRelativeName, fileSize)
                     fileDtos[id] = IncomingFileDto(
                         id = id,
                         fileName = protocolRelativeName,
                         size = fileSize,
                         fileType = guessMimeType(physicalFile.name),
-                        // 仅 <=2MB 小文件附带预哈希；大文件免全盘读取 SHA-256 阻塞，确保对方 <50ms 收到通知并立刻开始传输
+                        // <=32MB 文件附带 SHA-256 校验，确保多图/文档传输绝不损坏或错位
                         sha256 = if (fileSize <= FAST_PREHASH_THRESHOLD_BYTES) computeSha256(physicalFile) else null
                     )
                 }
@@ -2040,12 +2198,13 @@ class LocalSendProtocolEngine(context: Context) {
                 }
 
                 val acceptedIds = prepareResp.files.keys.filter { it in fileById }
-                val totalBytes = acceptedIds.sumOf { fileById.getValue(it).first.length() }
+                val totalBytes = acceptedIds.sumOf { fileById.getValue(it).third }
                 val totalSentBytes = AtomicLong(0L)
                 val completedCount = AtomicInteger(0)
                 val lastUiUpdateMs = AtomicLong(0L)
                 val transferStartMs = SystemClock.elapsedRealtime()
-                val parallelism = if (acceptedIds.size > 1 && totalBytes <= 80L * 1024 * 1024) 2 else 1
+                // 逐个串行上传并禁用 Keep-Alive 复用，彻底避免 NanoHTTPD 多图并发/流复用错位损坏
+                val parallelism = 1
                 val sem = Semaphore(parallelism)
 
                 coroutineScope {
@@ -2053,44 +2212,73 @@ class LocalSendProtocolEngine(context: Context) {
                         async(Dispatchers.IO) {
                             sem.withPermit {
                                 if (activeCancelFlag.get()) throw IOException("用户已取消传输")
-                                val (targetFile, relativeName) = fileById.getValue(fileId)
+                                val (targetFile, relativeName, exactSize) = fileById.getValue(fileId)
                                 val token = prepareResp.files.getValue(fileId)
                                 val uploadUrl = "$activeProtocol://${peer.ipAddress}:${peer.port}${LocalSendProtocol.UPLOAD_PATH}" +
                                     "?sessionId=${prepareResp.sessionId}&fileId=$fileId&token=$token"
 
-                                val streamBody = StreamFileRequestBody(
-                                    file = targetFile,
-                                    contentTypeStr = guessMimeType(targetFile.name),
-                                    shouldCancel = { activeCancelFlag.get() },
-                                    onChunkSent = { deltaBytes ->
-                                        val sentNow = totalSentBytes.addAndGet(deltaBytes.toLong())
-                                        val now = SystemClock.elapsedRealtime()
-                                        val prev = lastUiUpdateMs.get()
-                                        if (now - prev >= UI_PROGRESS_INTERVAL_MS && lastUiUpdateMs.compareAndSet(prev, now)) {
-                                            val elapsedMs = (now - transferStartMs).coerceAtLeast(1L)
-                                            val speedBps = (sentNow * 1000L) / elapsedMs
-                                            _activeTransfer.value = TransferTaskProgress(
-                                                sessionId = prepareResp.sessionId,
-                                                peerAlias = peer.alias,
-                                                isIncoming = false,
-                                                currentFileName = relativeName,
-                                                currentFileIndex = (completedCount.get() + 1).coerceAtMost(acceptedIds.size),
-                                                totalFileCount = acceptedIds.size,
-                                                transferredBytes = sentNow,
-                                                totalBytes = totalBytes,
-                                                bytesPerSec = speedBps,
-                                                statusText = "正在高速发送 (${idx + 1}/${acceptedIds.size}): $relativeName"
-                                            )
-                                        }
-                                    }
-                                )
+                                var lastErr: Exception? = null
+                                var uploaded = false
+                                for (attempt in 0..2) {
+                                    if (activeCancelFlag.get()) throw IOException("用户已取消传输")
+                                    var sentThisAttempt = 0L
+                                    try {
+                                        val streamBody = StreamFileRequestBody(
+                                            file = targetFile,
+                                            exactLength = exactSize,
+                                            contentTypeStr = guessMimeType(targetFile.name),
+                                            shouldCancel = { activeCancelFlag.get() },
+                                            onChunkSent = { deltaBytes ->
+                                                sentThisAttempt += deltaBytes
+                                                val sentNow = totalSentBytes.addAndGet(deltaBytes.toLong())
+                                                val now = SystemClock.elapsedRealtime()
+                                                val prev = lastUiUpdateMs.get()
+                                                if (now - prev >= UI_PROGRESS_INTERVAL_MS && lastUiUpdateMs.compareAndSet(prev, now)) {
+                                                    val elapsedMs = (now - transferStartMs).coerceAtLeast(1L)
+                                                    val speedBps = (sentNow * 1000L) / elapsedMs
+                                                    _activeTransfer.value = TransferTaskProgress(
+                                                        sessionId = prepareResp.sessionId,
+                                                        peerAlias = peer.alias,
+                                                        isIncoming = false,
+                                                        currentFileName = relativeName,
+                                                        currentFileIndex = (completedCount.get() + 1).coerceAtMost(acceptedIds.size),
+                                                        totalFileCount = acceptedIds.size,
+                                                        transferredBytes = sentNow,
+                                                        totalBytes = totalBytes,
+                                                        bytesPerSec = speedBps,
+                                                        statusText = "正在高速发送 (${idx + 1}/${acceptedIds.size}): $relativeName"
+                                                    )
+                                                }
+                                            }
+                                        )
 
-                                val uploadReq = Request.Builder().url(uploadUrl).post(streamBody).build()
-                                client.newCall(uploadReq).execute().use { resp ->
-                                    if (!resp.isSuccessful) {
-                                        throw IllegalStateException("上传失败: HTTP ${resp.code}")
+                                        val uploadReq = Request.Builder()
+                                            .url(uploadUrl)
+                                            .header("Connection", "close")
+                                            .post(streamBody)
+                                            .build()
+                                        client.newCall(uploadReq).execute().use { resp ->
+                                            if (resp.code == 401) {
+                                                throw IllegalStateException("对端要求输入 PIN 码 (HTTP 401)")
+                                            }
+                                            if (!resp.isSuccessful) {
+                                                throw IOException("上传失败: HTTP ${resp.code}")
+                                            }
+                                        }
+                                        uploaded = true
+                                        break
+                                    } catch (e: Exception) {
+                                        if (sentThisAttempt > 0L) {
+                                            totalSentBytes.addAndGet(-sentThisAttempt)
+                                        }
+                                        lastErr = e
+                                        if (activeCancelFlag.get() || e is IllegalStateException || attempt == 2) {
+                                            throw e
+                                        }
+                                        delay(350L)
                                     }
                                 }
+                                if (!uploaded && lastErr != null) throw lastErr
                                 completedCount.incrementAndGet()
 
                                 if (_saveToHistoryEnabled.value) {
@@ -2099,7 +2287,7 @@ class LocalSendProtocolEngine(context: Context) {
                                             id = "${prepareResp.sessionId}_$fileId",
                                             fileName = relativeName,
                                             filePath = targetFile.absolutePath,
-                                            sizeBytes = targetFile.length(),
+                                            sizeBytes = exactSize,
                                             peerAlias = peer.alias,
                                             isIncoming = false
                                         )
@@ -2133,7 +2321,9 @@ class LocalSendProtocolEngine(context: Context) {
                     removePeerByFingerprint(peer.fingerprint)
                 }
                 val connectedSsid = _connectedHotspotSsid.value
+                val clientHotspotPrefix = connectedHotspotSubnetPrefix
                 val isHotspotIsolatedRouterPeer = !connectedSsid.isNullOrBlank() &&
+                    (clientHotspotPrefix == null || !peer.ipAddress.startsWith("$clientHotspotPrefix.")) &&
                     !peer.ipAddress.startsWith("192.168.49.") &&
                     !peer.ipAddress.startsWith("192.168.43.")
                 val friendlyMsg = when {
@@ -2334,17 +2524,26 @@ class LocalSendProtocolEngine(context: Context) {
         missedProbeCounts[info.fingerprint] = 0
         synchronized(peerStateLock) {
             val existing = _discoveredPeers.value[info.fingerprint]
-            val localPrefix = (_availableInterfaces.value
-                .firstOrNull {
-                    it.interfaceName.startsWith("wlan") ||
-                        it.interfaceName.startsWith("eth") ||
-                        it.interfaceName.startsWith("ap") ||
-                        it.interfaceName.startsWith("swlan")
-                }?.ipv4Address
-                ?: _availableInterfaces.value.firstOrNull { it.interfaceName != "AUTO" }?.ipv4Address)
+            val hotspotHostPrefix = _hotspotState.value.takeIf { it.isActive }?.hotspotIp
                 ?.takeIf { it.contains('.') }
                 ?.substringBeforeLast('.')
-            // 若电脑有多网卡（例如同时有局域网 Wi-Fi 与虚拟网卡 IP），优先锁定同网段 IP 并保持稳定不来回跳变！
+            val activeHotspotPrefix = hotspotHostPrefix ?: connectedHotspotSubnetPrefix
+            val lanPrefix = (_availableInterfaces.value
+                .firstOrNull { opt ->
+                    opt.interfaceName != "AUTO" &&
+                        !isVpnFakeIp(opt.ipv4Address) &&
+                        !opt.displayLabel.startsWith("VPN") &&
+                        (opt.interfaceName.startsWith("wlan") || opt.interfaceName.startsWith("eth") ||
+                            opt.interfaceName.startsWith("ap") || opt.interfaceName.startsWith("swlan") ||
+                            opt.interfaceName.startsWith("softap") || opt.interfaceName.startsWith("sap"))
+                }?.ipv4Address
+                ?: _availableInterfaces.value.firstOrNull {
+                    it.interfaceName != "AUTO" && !isVpnFakeIp(it.ipv4Address) && !it.displayLabel.startsWith("VPN")
+                }?.ipv4Address)
+                ?.takeIf { it.contains('.') }
+                ?.substringBeforeLast('.')
+            val localPrefix = activeHotspotPrefix ?: lanPrefix
+            // 优先锁定当前活跃热点或同网段局域网 IP；若新上报 IP 命中热点网段则立即切换，不被旧 Wi-Fi IP 锁死
             val chosenIp = if (existing != null &&
                 existing.ipAddress != ip &&
                 localPrefix != null &&
@@ -2423,8 +2622,10 @@ class LocalSendProtocolEngine(context: Context) {
     }
 
     private fun isLanOrHotspotInterface(nif: NetworkInterface): Boolean {
+        if (isVpnInterface(nif)) return false
         val name = nif.name.lowercase()
         return name.startsWith("wlan") || name.startsWith("ap") || name.startsWith("swlan") ||
+            name.startsWith("softap") || name.startsWith("sap") || name.startsWith("p2p") ||
             name.startsWith("eth") || name.startsWith("rndis")
     }
 
@@ -2651,23 +2852,30 @@ class LocalSendProtocolEngine(context: Context) {
 
     private class StreamFileRequestBody(
         private val file: File,
+        private val exactLength: Long,
         private val contentTypeStr: String,
         private val shouldCancel: () -> Boolean,
         private val onChunkSent: (Int) -> Unit
     ) : RequestBody() {
         override fun contentType(): MediaType? = contentTypeStr.toMediaTypeOrNull()
-        override fun contentLength(): Long = file.length()
+        override fun contentLength(): Long = exactLength
         override fun writeTo(sink: BufferedSink) {
             BufferedInputStream(FileInputStream(file), FILE_STREAM_BUF_BYTES).use { input ->
                 val buffer = ByteArray(FILE_STREAM_BUF_BYTES)
-                while (true) {
+                var totalWritten = 0L
+                while (totalWritten < exactLength) {
                     if (shouldCancel()) throw IOException("Upload cancelled")
-                    val count = input.read(buffer)
+                    val toRead = minOf(buffer.size.toLong(), exactLength - totalWritten).toInt()
+                    val count = input.read(buffer, 0, toRead)
                     if (count < 0) break
                     sink.write(buffer, 0, count)
+                    totalWritten += count
                     onChunkSent(count)
                 }
                 sink.flush()
+                if (totalWritten != exactLength) {
+                    throw IOException("File size changed during upload: expected=$exactLength actual=$totalWritten")
+                }
             }
         }
     }
@@ -2678,7 +2886,7 @@ class LocalSendProtocolEngine(context: Context) {
         private const val INCOMING_NOTIF_ID = 53318
         private const val FILE_STREAM_BUF_BYTES = 256 * 1024
         private const val SOCKET_BUF_BYTES = 512 * 1024
-        private const val FAST_PREHASH_THRESHOLD_BYTES = 0L
+        private const val FAST_PREHASH_THRESHOLD_BYTES = 32L * 1024 * 1024
         private const val UI_PROGRESS_INTERVAL_MS = 150L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         val BT_RFCOMM_UUID: UUID = UUID.fromString("8ce255c0-200a-11e0-ac64-0800200c9a66")
@@ -2798,11 +3006,28 @@ class WebLinkPortalHttpServer(
                     } else {
                         target
                     }
-                    val displayName = if (target.isDirectory) "${target.name}.zip" else target.name
-                    val fis = FileInputStream(downloadFile)
+                    val displayName = (if (target.isDirectory) "${target.name}.zip" else target.name)
+                        .replace("\"", "_")
+                        .replace("\r", "")
+                        .replace("\n", "")
+                    val rawFis = FileInputStream(downloadFile)
+                    val stream: InputStream = if (target.isDirectory) {
+                        object : FilterInputStream(rawFis) {
+                            override fun close() {
+                                try {
+                                    super.close()
+                                } finally {
+                                    runCatching { downloadFile.delete() }
+                                }
+                            }
+                        }
+                    } else {
+                        rawFis
+                    }
                     val encodedName = URLEncoder.encode(displayName, "UTF-8").replace("+", "%20")
-                    newFixedLengthResponse(Response.Status.OK, "application/octet-stream", fis, downloadFile.length()).apply {
+                    newFixedLengthResponse(Response.Status.OK, "application/octet-stream", stream, downloadFile.length()).apply {
                         addHeader("Content-Disposition", "attachment; filename=\"$displayName\"; filename*=UTF-8''$encodedName")
+                        closeConnection(true)
                     }
                 }
                 session.method == Method.POST && session.uri == "/upload" -> {
@@ -2814,7 +3039,8 @@ class WebLinkPortalHttpServer(
                     }
                     val contentLen = session.headers["content-length"]?.toLongOrNull() ?: 0L
                     val saveDir = saveDirProvider().apply { mkdirs() }
-                    val dest = File(saveDir, cleanName)
+                    val dest = resolveUniqueWebDest(saveDir, cleanName)
+                    val partFile = File(saveDir, ".${dest.name}.${UUID.randomUUID().toString().take(8)}.gmy_part")
                     val clientIp = session.remoteIpAddress ?: "Browser"
                     val webSessionId = "web_rx_${System.currentTimeMillis()}"
                     val startMs = SystemClock.elapsedRealtime()
@@ -2824,48 +3050,68 @@ class WebLinkPortalHttpServer(
                             sessionId = webSessionId,
                             peerAlias = "网页端 ($clientIp)",
                             isIncoming = true,
-                            currentFileName = cleanName,
+                            currentFileName = dest.name,
                             currentFileIndex = 1,
                             totalFileCount = 1,
                             transferredBytes = 0L,
                             totalBytes = contentLen,
-                            statusText = "正在从网页端接收: $cleanName"
+                            statusText = "正在从网页端接收: ${dest.name}"
                         )
                     )
-                    BufferedOutputStream(FileOutputStream(dest), 512 * 1024).use { bos ->
-                        val buf = ByteArray(256 * 1024)
-                        var remaining = contentLen
-                        var received = 0L
-                        while (remaining > 0) {
-                            val r = session.inputStream.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
-                            if (r < 0) break
-                            bos.write(buf, 0, r)
-                            remaining -= r
-                            received += r
-                            val now = SystemClock.elapsedRealtime()
-                            if (now - lastNotifyMs >= 150L) {
-                                lastNotifyMs = now
-                                val speed = (received * 1000L) / (now - startMs).coerceAtLeast(1L)
-                                onWebUploadProgress(
-                                    TransferTaskProgress(
-                                        sessionId = webSessionId,
-                                        peerAlias = "网页端 ($clientIp)",
-                                        isIncoming = true,
-                                        currentFileName = cleanName,
-                                        currentFileIndex = 1,
-                                        totalFileCount = 1,
-                                        transferredBytes = received,
-                                        totalBytes = contentLen,
-                                        bytesPerSec = speed,
-                                        statusText = "正在从网页端高速接收: $cleanName"
+                    var received = 0L
+                    try {
+                        BufferedOutputStream(FileOutputStream(partFile), 512 * 1024).use { bos ->
+                            val buf = ByteArray(256 * 1024)
+                            var remaining = contentLen
+                            while (remaining > 0) {
+                                val r = session.inputStream.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+                                if (r < 0) break
+                                bos.write(buf, 0, r)
+                                remaining -= r
+                                received += r
+                                val now = SystemClock.elapsedRealtime()
+                                if (now - lastNotifyMs >= 150L) {
+                                    lastNotifyMs = now
+                                    val speed = (received * 1000L) / (now - startMs).coerceAtLeast(1L)
+                                    onWebUploadProgress(
+                                        TransferTaskProgress(
+                                            sessionId = webSessionId,
+                                            peerAlias = "网页端 ($clientIp)",
+                                            isIncoming = true,
+                                            currentFileName = dest.name,
+                                            currentFileIndex = 1,
+                                            totalFileCount = 1,
+                                            transferredBytes = received,
+                                            totalBytes = contentLen,
+                                            bytesPerSec = speed,
+                                            statusText = "正在从网页端高速接收: ${dest.name}"
+                                        )
                                     )
-                                )
+                                }
+                            }
+                            bos.flush()
+                        }
+                        if (received != contentLen) {
+                            runCatching { partFile.delete() }
+                            return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Truncated upload").apply {
+                                closeConnection(true)
                             }
                         }
-                        bos.flush()
+                        val finalDest = if (dest.exists()) resolveUniqueWebDest(saveDir, cleanName) else dest
+                        if (!partFile.renameTo(finalDest)) {
+                            partFile.copyTo(finalDest, overwrite = true)
+                            runCatching { partFile.delete() }
+                        }
+                        onFileUploadedFromWeb(finalDest, clientIp)
+                        newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", "{\"status\":\"ok\",\"name\":\"${finalDest.name}\"}").apply {
+                            closeConnection(true)
+                        }
+                    } catch (e: Exception) {
+                        runCatching { partFile.delete() }
+                        newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, "Upload error: ${e.message}").apply {
+                            closeConnection(true)
+                        }
                     }
-                    onFileUploadedFromWeb(dest, clientIp)
-                    newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", "{\"status\":\"ok\",\"name\":\"${dest.name}\"}")
                 }
                 else -> {
                     newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", buildPortalHtml(expectedPin))
@@ -2875,6 +3121,28 @@ class WebLinkPortalHttpServer(
             newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, "Server handled request: ${e.message}")
         }
     }
+
+    private fun resolveUniqueWebDest(saveDir: File, cleanName: String): File {
+        val base = File(saveDir, cleanName)
+        if (!base.exists()) return base
+        val dot = cleanName.lastIndexOf('.')
+        val stem = if (dot > 0) cleanName.substring(0, dot) else cleanName
+        val ext = if (dot > 0) cleanName.substring(dot) else ""
+        var counter = 1
+        var candidate = File(saveDir, "${stem}_($counter)$ext")
+        while (candidate.exists()) {
+            counter++
+            candidate = File(saveDir, "${stem}_($counter)$ext")
+        }
+        return candidate
+    }
+
+    private fun escapeHtml(text: String): String = text
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")
 
     private fun buildPinGateHtml(): String = """
         <!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -2900,19 +3168,20 @@ class WebLinkPortalHttpServer(
     private fun buildPortalHtml(pin: String?): String {
         val pinSuffix = if (!pin.isNullOrBlank()) "?pin=$pin" else ""
         val files = sharedFilesProvider()
+        val safeAlias = escapeHtml(aliasProvider())
         val filesHtml = if (files.isEmpty()) {
             "<p style='color:#9AA0A6;font-size:14px;margin:8px 0;'>手机端暂未添加共享文件。在手机端点击「添加发给电脑的文件」后，点击上方「刷新清单」即可下载。</p>"
         } else {
             files.mapIndexed { i, f ->
                 val badge = if (f.isDirectory) "📁 文件夹打包" else "📄"
                 val sizeLabel = if (f.isDirectory) "自动打包 .zip" else formatWebSize(f.length())
-                "<div class='item'><span class='fname'>$badge ${f.name} <small style='color:#9AA0A6'>($sizeLabel)</small></span>" +
+                "<div class='item'><span class='fname'>$badge ${escapeHtml(f.name)} <small style='color:#9AA0A6'>($sizeLabel)</small></span>" +
                     "<a class='btn' href='/download/$i$pinSuffix'>下载</a></div>"
             }.joinToString("")
         }
         return """
             <!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-            <title>${aliasProvider()} · GMY 网页快传</title>
+            <title>$safeAlias · GMY 网页快传</title>
             <style>
             body{background:#12141A;color:#ECEFF4;font-family:system-ui,sans-serif;max-width:640px;margin:20px auto;padding:0 16px}
             .card{background:#1E222B;border:1px solid #2D3340;border-radius:16px;padding:18px;margin-bottom:16px}
@@ -2923,7 +3192,7 @@ class WebLinkPortalHttpServer(
             .btn-sec{background:#2D3340;color:#ECEFF4;text-decoration:none;padding:6px 12px;border-radius:8px;font-size:12px;border:none;cursor:pointer}
             .dropzone{border:1.5px dashed #4B5565;border-radius:12px;padding:18px;text-align:center;margin:10px 0;cursor:pointer;background:#161920}
             </style></head><body>
-            <h2>📡 ${aliasProvider()} · 电脑 / 手机网页互传</h2>
+            <h2>📡 $safeAlias · 电脑 / 手机网页互传</h2>
             <div class="card">
               <div class="row"><h3 style="margin:0">📥 从手机下载到电脑 (${files.size})</h3><button class="btn-sec" onclick="location.reload()">🔄 刷新清单</button></div>
               <div style="margin-top:8px">$filesHtml</div>

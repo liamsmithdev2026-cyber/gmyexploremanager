@@ -17,7 +17,9 @@ import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import android.widget.Toast
+import java.util.UUID
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
@@ -2541,6 +2543,22 @@ fun LocalSendScreen(
                                 }
                             }
 
+                            if (engine.isVpnActive()) {
+                                Surface(
+                                    color = Color(0xFFF59E0B).copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "检测到 VPN 正在运行，若对方无法连接或扫不到，请先暂时关闭 VPN",
+                                        color = Color(0xFFFBBF24),
+                                        fontSize = 11.sp,
+                                        lineHeight = 15.sp,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                    )
+                                }
+                            }
+
                             if (hotspotQrTab == 0) {
                                 Column(
                                     modifier = Modifier.fillMaxWidth(),
@@ -2566,6 +2584,7 @@ fun LocalSendScreen(
                                     )
                                 }
                             } else {
+                                val hasValidIp = hotspotState.hotspotIp.contains('.')
                                 val portalUrlStr = hotspotState.portalUrl.ifBlank { "http://${hotspotState.hotspotIp}:${hotspotState.portalPort}" }
                                 Column(
                                     modifier = Modifier.fillMaxWidth(),
@@ -2577,19 +2596,39 @@ fun LocalSendScreen(
                                         shape = RoundedCornerShape(14.dp),
                                         modifier = Modifier.size(198.dp)
                                     ) {
-                                        UrlMatrixQrCanvas(
-                                            content = portalUrlStr,
-                                            modifier = Modifier.fillMaxSize().padding(10.dp)
-                                        )
+                                        if (hasValidIp) {
+                                            UrlMatrixQrCanvas(
+                                                content = portalUrlStr,
+                                                modifier = Modifier.fillMaxSize().padding(10.dp)
+                                            )
+                                        } else {
+                                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                CircularProgressIndicator(color = LsAccentBlue, modifier = Modifier.size(32.dp))
+                                            }
+                                        }
                                     }
                                     Text(
-                                        text = "仅用于对方未安装本软件时：需先连上上方热点，再用系统浏览器扫此码打开 $portalUrlStr",
+                                        text = if (hasValidIp) {
+                                            "仅用于对方未安装本软件时：需先连上上方热点，再用系统浏览器扫此码打开 $portalUrlStr"
+                                        } else {
+                                            "正在分配热点局域网 IP，请稍候..."
+                                        },
                                         color = LsTextSecondary,
                                         fontSize = 11.sp,
                                         textAlign = TextAlign.Center,
                                         lineHeight = 16.sp
                                     )
                                 }
+                            }
+                            TextButton(
+                                onClick = {
+                                    engine.rescanHotspotPeersNow()
+                                    Toast.makeText(context, "正在重新搜索热点中的设备...", Toast.LENGTH_SHORT).show()
+                                }
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, tint = LsAccentBlue, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("重新搜索设备", color = LsAccentBlue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -3292,10 +3331,15 @@ private fun createTempTextPayloadFile(context: Context, fileName: String, conten
 }
 
 private fun resolveUriToCacheFile(context: Context, uri: Uri): File? {
-    val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+    val rawName = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
         if (c.moveToFirst()) c.getString(0) else null
-    } ?: "shared_${System.currentTimeMillis()}"
-    val out = File(File(context.cacheDir, "localsend_pick").apply { mkdirs() }, name)
+    }?.substringAfterLast('/')?.substringAfterLast('\\')?.trim()
+    val inferredExt = context.contentResolver.getType(uri)
+        ?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+    val baseName = if (!rawName.isNullOrBlank()) rawName else "shared_${UUID.randomUUID().toString().take(8)}"
+    val safeName = if (baseName.contains('.') || inferredExt.isNullOrBlank()) baseName else "$baseName.$inferredExt"
+    val uniqueDir = File(File(context.cacheDir, "localsend_pick"), UUID.randomUUID().toString().take(8)).apply { mkdirs() }
+    val out = File(uniqueDir, safeName)
     return runCatching {
         context.contentResolver.openInputStream(uri)?.use { input ->
             java.io.BufferedOutputStream(out.outputStream(), 256 * 1024).use { output ->

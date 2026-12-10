@@ -15,6 +15,8 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.webkit.MimeTypeMap
+import java.util.UUID
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -268,14 +270,15 @@ class MainActivity : ComponentActivity() {
             return uri.path?.let { File(it) }?.takeIf { it.exists() }
         }
         return runCatching {
-            var displayName = "shared_${System.currentTimeMillis()}"
-            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    cursor.getString(0)?.takeIf { it.isNotBlank() }?.let { displayName = it }
-                }
-            }
-            val shareCacheDir = File(cacheDir, "localsend_share_staging").apply { mkdirs() }
-            val destFile = File(shareCacheDir, displayName)
+            val rawName = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }?.substringAfterLast('/')?.substringAfterLast('\\')?.trim()
+            val inferredExt = contentResolver.getType(uri)
+                ?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+            val baseName = if (!rawName.isNullOrBlank()) rawName else "shared_${UUID.randomUUID().toString().take(8)}"
+            val safeName = if (baseName.contains('.') || inferredExt.isNullOrBlank()) baseName else "$baseName.$inferredExt"
+            val shareCacheDir = File(File(cacheDir, "localsend_share_staging"), UUID.randomUUID().toString().take(8)).apply { mkdirs() }
+            val destFile = File(shareCacheDir, safeName)
             contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(destFile).use { output ->
                     input.copyTo(output, bufferSize = 32 * 1024)

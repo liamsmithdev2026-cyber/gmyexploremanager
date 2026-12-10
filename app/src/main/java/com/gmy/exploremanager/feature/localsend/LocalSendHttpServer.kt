@@ -120,7 +120,11 @@ class LocalSendHttpServer(
                 } catch (e: Exception) {
                     Log.w(TAG, "TLS handshake warning: ${e.message}")
                 }
-                super.run()
+                try {
+                    super.run()
+                } finally {
+                    clientFingerprint.remove()
+                }
             }
         }
     }
@@ -224,8 +228,9 @@ class LocalSendHttpServer(
         }
 
         val sessionId = UUID.randomUUID().toString()
+        val reservedPaths = HashSet<String>()
         val targets = acceptedFileMap.mapValues { (fileId, dto) ->
-            val dest = resolveRelativeOrUniqueFile(targetSaveDir, dto.fileName, fileId)
+            val dest = resolveRelativeOrUniqueFile(targetSaveDir, dto.fileName, fileId, reservedPaths)
             IncomingTarget(
                 fileId = fileId,
                 token = UUID.randomUUID().toString(),
@@ -239,33 +244,38 @@ class LocalSendHttpServer(
             sessionId = sessionId,
             files = targets.mapValues { it.value.token }
         )
-        return newFixedLengthResponse(Response.Status.OK, MIME_JSON, gson.toJson(resp))
+        return newFixedLengthResponse(Response.Status.OK, MIME_JSON, gson.toJson(resp)).apply {
+            closeConnection(true)
+        }
     }
 
     private fun handleReceiveFile(session: IHTTPSession): Response {
         val sessionId = session.parms["sessionId"]
-            ?: return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Missing sessionId")
+            ?: return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Missing sessionId").apply { closeConnection(true) }
         val fileId = session.parms["fileId"]
-            ?: return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Missing fileId")
+            ?: return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Missing fileId").apply { closeConnection(true) }
         val token = session.parms["token"]
-            ?: return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Missing token")
+            ?: return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Missing token").apply { closeConnection(true) }
 
         val incomingSession = activeSessions[sessionId]
         val target = incomingSession?.targets?.get(fileId)
             ?: return if (cancelledSessions.remove(sessionId) == true) {
-                newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Transfer cancelled")
+                newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Transfer cancelled").apply { closeConnection(true) }
             } else {
-                newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Unknown session or fileId")
+                newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Unknown session or fileId").apply { closeConnection(true) }
             }
 
         if (target.token != token) {
-            return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Token mismatch")
+            return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Token mismatch").apply { closeConnection(true) }
+        }
+        if (target.completed) {
+            return newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "").apply { closeConnection(true) }
         }
 
         val isChunked = isChunkedTransfer(session)
         val contentLength = headerValueIgnoreCase(session, "content-length")?.toLongOrNull()
         if (!isChunked && contentLength != null && contentLength != target.meta.size) {
-            return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Content-Length mismatch")
+            return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Content-Length mismatch").apply { closeConnection(true) }
         }
 
         val totalSessionBytes = incomingSession.totalSessionBytes
@@ -274,18 +284,19 @@ class LocalSendHttpServer(
         val expectedSha = target.meta.sha256?.takeIf { it.isNotBlank() }
         val digest = if (expectedSha != null) MessageDigest.getInstance("SHA-256") else null
         val sourceStream: InputStream = if (isChunked) ChunkedHttpInputStream(session.inputStream) else session.inputStream
+        val parentDir = (target.destFile.parentFile ?: saveDirProvider()).apply { mkdirs() }
+        val partFile = File(parentDir, ".${target.destFile.name}.${UUID.randomUUID().toString().take(8)}.gmy_part")
 
         return try {
-            target.destFile.parentFile?.mkdirs()
-            BufferedOutputStream(FileOutputStream(target.destFile), FILE_WRITE_BUF_BYTES).use { bos ->
+            var received = 0L
+            BufferedOutputStream(FileOutputStream(partFile), FILE_WRITE_BUF_BYTES).use { bos ->
                 val buffer = ByteArray(BUFFER_SIZE)
-                var received = 0L
                 // chunked 传输需一直读到末尾 0\r\n\r\n 结束块；定长传输精确读满 target.meta.size 字节
                 while (isChunked || received < target.meta.size) {
                     if (target.cancelled || !activeSessions.containsKey(sessionId)) {
-                        target.destFile.delete()
+                        runCatching { partFile.delete() }
                         onTransferActiveChanged(activeSessions.isNotEmpty())
-                        return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Cancelled")
+                        return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Cancelled").apply { closeConnection(true) }
                     }
                     val toRead = if (isChunked) {
                         buffer.size
@@ -295,8 +306,8 @@ class LocalSendHttpServer(
                     val count = sourceStream.read(buffer, 0, toRead)
                     if (count < 0) break
                     if (isChunked && received + count > target.meta.size) {
-                        target.destFile.delete()
-                        return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Payload exceeds declared size")
+                        runCatching { partFile.delete() }
+                        return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Payload exceeds declared size").apply { closeConnection(true) }
                     }
                     bos.write(buffer, 0, count)
                     digest?.update(buffer, 0, count)
@@ -325,25 +336,34 @@ class LocalSendHttpServer(
                     }
                 }
                 bos.flush()
-                if (received != target.meta.size) {
-                    target.destFile.delete()
-                    return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Truncated body")
-                }
+            }
+            if (received != target.meta.size) {
+                runCatching { partFile.delete() }
+                return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Truncated body").apply { closeConnection(true) }
             }
             if (expectedSha != null && digest != null) {
                 val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                 if (!expectedSha.equals(actualSha, ignoreCase = true)) {
-                    target.destFile.delete()
-                    return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "SHA-256 mismatch")
+                    runCatching { partFile.delete() }
+                    return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "SHA-256 mismatch").apply { closeConnection(true) }
                 }
+            }
+            val finalDest = if (target.destFile.exists()) {
+                resolveRelativeOrUniqueFile(parentDir, target.destFile.name, fileId)
+            } else {
+                target.destFile
+            }
+            if (!partFile.renameTo(finalDest)) {
+                partFile.copyTo(finalDest, overwrite = true)
+                runCatching { partFile.delete() }
             }
             target.completed = true
             onFileReceivedRecord(
                 TransferHistoryRecord(
                     id = "${sessionId}_$fileId",
-                    fileName = target.destFile.name,
-                    filePath = target.destFile.absolutePath,
-                    sizeBytes = target.destFile.length(),
+                    fileName = finalDest.name,
+                    filePath = finalDest.absolutePath,
+                    sizeBytes = finalDest.length(),
                     peerAlias = incomingSession.peerInfo.alias,
                     isIncoming = true
                 )
@@ -360,22 +380,22 @@ class LocalSendHttpServer(
                         sessionId = sessionId,
                         peerAlias = incomingSession.peerInfo.alias,
                         isIncoming = true,
-                        currentFileName = target.destFile.name,
+                        currentFileName = finalDest.name,
                         currentFileIndex = totalFiles,
                         totalFileCount = totalFiles,
                         transferredBytes = totalSessionBytes,
                         totalBytes = totalSessionBytes,
                         bytesPerSec = avgBps,
-                        statusText = "接收完成，已保存至 ${target.destFile.parentFile?.name ?: "GMYExplore"}",
+                        statusText = "接收完成，已保存至 ${finalDest.parentFile?.name ?: "GMYExplore"}",
                         isCompleted = true
                     )
                 )
             }
-            newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "")
+            newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "").apply { closeConnection(true) }
         } catch (e: Exception) {
-            target.destFile.delete()
+            runCatching { partFile.delete() }
             onTransferActiveChanged(activeSessions.isNotEmpty())
-            newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Receive interrupted")
+            newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Receive interrupted").apply { closeConnection(true) }
         }
     }
 
@@ -529,7 +549,12 @@ class LocalSendHttpServer(
     /**
      * 支持接收相对子路径（如 `folder/sub/file.txt`）并自动防止路径穿越与重名覆盖
      */
-    private fun resolveRelativeOrUniqueFile(baseDir: File, rawFileName: String, fallbackId: String): File {
+    private fun resolveRelativeOrUniqueFile(
+        baseDir: File,
+        rawFileName: String,
+        fallbackId: String,
+        reservedPaths: MutableSet<String> = mutableSetOf()
+    ): File {
         val normalized = rawFileName.replace('\\', '/')
             .split('/')
             .filter { it.isNotBlank() && it != "." && it != ".." }
@@ -539,17 +564,19 @@ class LocalSendHttpServer(
         val target = File(baseDir, normalized)
         val parent = target.parentFile ?: baseDir
         parent.mkdirs()
-        if (!target.exists()) return target
+        if (!target.exists() && reservedPaths.add(target.absolutePath.lowercase())) {
+            return target
+        }
 
         val name = target.name
         val dot = name.lastIndexOf('.')
         val stem = if (dot > 0) name.substring(0, dot) else name
         val ext = if (dot > 0) name.substring(dot) else ""
         var counter = 1
-        var candidate = target
-        while (candidate.exists()) {
-            candidate = File(parent, "${stem}_($counter)$ext")
+        var candidate = File(parent, "${stem}_($counter)$ext")
+        while (candidate.exists() || !reservedPaths.add(candidate.absolutePath.lowercase())) {
             counter++
+            candidate = File(parent, "${stem}_($counter)$ext")
         }
         return candidate
     }
