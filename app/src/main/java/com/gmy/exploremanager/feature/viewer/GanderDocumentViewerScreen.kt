@@ -5057,7 +5057,16 @@ private fun MtStyleTextCodeEditorScreen(
                                         showFileSubMenu = true
                                     }
                                 )
-                                // 2. 搜索
+                                // 2. 分享（支持系统分享与 LocalSend 快传）
+                                DropdownMenuItem(
+                                    text = { Text("分享", color = menuTxtColor, fontSize = 15.sp) },
+                                    leadingIcon = { Icon(Icons.Default.Share, contentDescription = null, tint = menuTxtColor) },
+                                    onClick = {
+                                        showTopMoreMenu = false
+                                        onShareViaLocalSend(currentFileItem)
+                                    }
+                                )
+                                // 3. 搜索
                                 DropdownMenuItem(
                                     text = { Text("搜索", color = menuTxtColor, fontSize = 15.sp) },
                                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = menuTxtColor) },
@@ -5208,6 +5217,14 @@ private fun MtStyleTextCodeEditorScreen(
                                     onClick = {
                                         showFileSubMenu = false
                                         showSaveAsDialog = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("分享", color = menuTxtColor) },
+                                    leadingIcon = { Icon(Icons.Default.Share, contentDescription = null, tint = menuTxtColor) },
+                                    onClick = {
+                                        showFileSubMenu = false
+                                        onShareViaLocalSend(currentFileItem)
                                     }
                                 )
                                 DropdownMenuItem(

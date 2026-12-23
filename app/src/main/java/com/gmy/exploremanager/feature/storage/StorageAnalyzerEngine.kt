@@ -96,6 +96,7 @@ class StorageAnalyzerEngine(private val context: Context) {
         var screenshotCount = 0
         var appCollectionCount = 0
         var vaultCount = 0
+        var codeCount = 0
 
         val archiveExts = setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso", "jar")
         val apkExts = setOf("apk", "apks", "xapk")
@@ -103,6 +104,8 @@ class StorageAnalyzerEngine(private val context: Context) {
         val imgExts = StorageCategory.IMAGE.extensions
         val vidExts = StorageCategory.VIDEO.extensions
         val audExts = StorageCategory.AUDIO.extensions
+        val enabledCodeExts = com.gmy.exploremanager.ui.CodeLanguageManager.getEnabledExtensions(context)
+        val allCodeExts = com.gmy.exploremanager.ui.CodeLanguageManager.getAllScannableExtensions(context)
 
         val projection = arrayOf(
             MediaStore.Files.FileColumns.DATA,
@@ -153,6 +156,9 @@ class StorageAnalyzerEngine(private val context: Context) {
                             ext in apkExts -> apkCount++
                             ext in archiveExts -> archiveCount++
                         }
+                        if (ext in enabledCodeExts) {
+                            codeCount++
+                        }
                     }
 
                     if (pathLower.contains("/weixin/") || pathLower.contains("/micromsg/")) wechatCount++
@@ -184,7 +190,7 @@ class StorageAnalyzerEngine(private val context: Context) {
                         if (length >= 50L * 1024 * 1024 && largeFiles.size < 50) {
                             largeFiles.add(item)
                         }
-                    } else if (cat != StorageCategory.APP_CACHE && (cat != StorageCategory.OTHER || ext in archiveExts || ext in apkExts)) {
+                    } else if (cat != StorageCategory.APP_CACHE && (cat != StorageCategory.OTHER || ext in archiveExts || ext in apkExts || ext in allCodeExts)) {
                         val capLimit = if (cat == StorageCategory.IMAGE) maxIndexedFiles.coerceAtLeast(6000) else 15000
                         if (nonVideoIndexed.size < capLimit) {
                             nonVideoIndexed.add(item)
@@ -328,7 +334,7 @@ class StorageAnalyzerEngine(private val context: Context) {
             documentCount = documentCount,
             apkCount = apkCount,
             archiveCount = archiveCount,
-            tagCount = 0,
+            tagCount = codeCount,
             vaultCount = vaultCount,
             wechatCount = wechatCount,
             qqCount = qqCount,
@@ -805,9 +811,11 @@ class StorageAnalyzerEngine(private val context: Context) {
         var screenshotCount = 0
         var appCollectionCount = 0
         var recycleBinCount = 0
+        var codeCount = 0
 
         val archiveExts = setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso", "jar")
         val apkExts = setOf("apk", "apks", "xapk")
+        val enabledCodeExts = com.gmy.exploremanager.ui.CodeLanguageManager.getEnabledExtensions(context)
 
         fun recordFolderBytes(file: File, bytes: Long) {
             val rel = file.absolutePath.removePrefix(rootPath).trimStart('/')
@@ -861,6 +869,9 @@ class StorageAnalyzerEngine(private val context: Context) {
                         cat == StorageCategory.DOCUMENT -> documentCount++
                         ext in apkExts -> apkCount++
                         ext in archiveExts -> archiveCount++
+                    }
+                    if (ext in enabledCodeExts) {
+                        codeCount++
                     }
 
                     // 快捷访问精准路径匹配计数
@@ -1041,7 +1052,7 @@ class StorageAnalyzerEngine(private val context: Context) {
             documentCount = documentCount,
             apkCount = apkCount,
             archiveCount = archiveCount,
-            tagCount = 0,
+            tagCount = codeCount,
             vaultCount = vaultCount,
             wechatCount = wechatCount,
             qqCount = qqCount,
@@ -1559,6 +1570,7 @@ class StorageAnalyzerEngine(private val context: Context) {
             "IMAGE" -> ext in StorageCategory.IMAGE.extensions && (sizeBytes >= 2048L || inDownloadOrUser || deepScan)
             "AUDIO" -> ext in StorageCategory.AUDIO.extensions && (sizeBytes >= 2048L || inDownloadOrUser || deepScan)
             "DOCUMENT" -> ext in StorageCategory.DOCUMENT.extensions
+            "CODE" -> ext in com.gmy.exploremanager.ui.CodeLanguageManager.getAllScannableExtensions(context)
             "APK" -> ext in StorageCategory.APK.extensions
             "ARCHIVE" -> ext in StorageCategory.ARCHIVE.extensions
             else -> false
@@ -1570,12 +1582,16 @@ class StorageAnalyzerEngine(private val context: Context) {
         "IMAGE" -> StorageCategory.IMAGE
         "AUDIO" -> StorageCategory.AUDIO
         "DOCUMENT" -> StorageCategory.DOCUMENT
+        "CODE" -> StorageCategory.DOCUMENT
         "APK" -> StorageCategory.APK
         "ARCHIVE" -> StorageCategory.ARCHIVE
         else -> StorageCategory.OTHER
     }
 
-    private fun extensionsForCategory(categoryKey: String): Set<String> = targetCategoryEnum(categoryKey).extensions
+    private fun extensionsForCategory(categoryKey: String): Set<String> = when (categoryKey) {
+        "CODE" -> com.gmy.exploremanager.ui.CodeLanguageManager.getAllScannableExtensions(context)
+        else -> targetCategoryEnum(categoryKey).extensions
+    }
 
     private fun mergePreservingAllVideos(items: List<FileItem>, maxNonVideoFiles: Int): List<FileItem> {
         val vidExts = StorageCategory.VIDEO.extensions
@@ -1944,7 +1960,12 @@ class StorageAnalyzerEngine(private val context: Context) {
 
         fun mergeItems(list: List<FileItem>) {
             for (item in list) {
-                if (item.category != catEnum && item.extension.lowercase() !in targetExts) continue
+                val extLower = item.extension.lowercase()
+                if (categoryKey == "CODE") {
+                    if (extLower !in targetExts) continue
+                } else if (item.category != catEnum && extLower !in targetExts) {
+                    continue
+                }
                 val prev = merged[item.path]
                 // 使用 != 比较：无论是新建、变大/变小、甚至旧时间戳文件覆盖替换都能即时更新！
                 if (prev == null || item.sizeBytes != prev.sizeBytes || item.lastModified != prev.lastModified) {
@@ -2050,7 +2071,8 @@ class StorageAnalyzerEngine(private val context: Context) {
             mergeItems(msHits)
         }
 
-        if (!deepScan) {
+        val shouldRunFullScan = deepScan || categoryKey == "CODE"
+        if (!shouldRunFullScan) {
             val lightFinal = sortedSnapshot()
             saveCachedCategoryFiles(categoryKey, lightFinal)
             if (categoryKey == "VIDEO") saveCachedDiscoveredVideos(lightFinal)

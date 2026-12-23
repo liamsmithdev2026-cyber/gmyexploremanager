@@ -102,10 +102,17 @@ fun HomeDashboardScreen(
     }
 
     val context = androidx.compose.ui.platform.LocalContext.current
-    var taggedCount by remember { mutableIntStateOf(FileTagManager.peekCachedTotalTaggedCount()) }
-    LaunchedEffect(FileTagManager.tagVersion) {
-        taggedCount = withContext(Dispatchers.IO) {
-            FileTagManager.getTotalTaggedFileCount(context)
+    val codeLangVer = CodeLanguageManager.version
+    var liveCodeCount by remember { mutableIntStateOf(counts.tagCount) }
+    LaunchedEffect(codeLangVer, report) {
+        liveCodeCount = withContext(Dispatchers.IO) {
+            val enabledExts = CodeLanguageManager.getEnabledExtensions(context)
+            val fromReport = report?.allIndexedFiles.orEmpty()
+            val fromCache = com.gmy.exploremanager.feature.storage.StorageAnalyzerEngine(context)
+                .loadCachedCategoryFiles("CODE")
+            val combined = (fromCache + fromReport).distinctBy { it.path }
+            val matched = combined.count { it.extension.lowercase() in enabledExts }
+            if (matched > 0 || fromCache.isNotEmpty()) matched else counts.tagCount
         }
     }
     var localVaultCount by remember { mutableIntStateOf(0) }
@@ -115,7 +122,7 @@ fun HomeDashboardScreen(
         }
     }
 
-    val categories = remember(counts, taggedCount, localVaultCount) {
+    val categories = remember(counts, liveCodeCount, localVaultCount) {
         listOf(
             CategoryEntry("图片", counts.imageCount, "", Icons.Default.Image, R.drawable.ic_cat_image, Color(0xFF4A90E2)) { onOpenCategory("IMAGE") },
             CategoryEntry("视频", counts.videoCount, "", Icons.Default.PlayArrow, R.drawable.ic_cat_video, Color(0xFFE85D5D)) { onOpenCategory("VIDEO") },
@@ -123,7 +130,7 @@ fun HomeDashboardScreen(
             CategoryEntry("文档", counts.documentCount, "", Icons.Default.Description, R.drawable.ic_cat_document, Color(0xFFF5B400)) { onOpenCategory("DOCUMENT") },
             CategoryEntry("安装包", counts.apkCount, "", Icons.Default.Android, R.drawable.ic_cat_apk, Color(0xFF34C759)) { onOpenCategory("APK") },
             CategoryEntry("压缩包", counts.archiveCount, "", Icons.Default.FolderZip, R.drawable.ic_cat_archive, Color(0xFFEAB308)) { onOpenCategory("ARCHIVE") },
-            CategoryEntry("标签", maxOf(counts.tagCount, taggedCount), "", Icons.Default.Label, R.drawable.ic_cat_tag, Color(0xFF3B82F6)) { onOpenCategory("TAG") },
+            CategoryEntry("代码", liveCodeCount, "", Icons.Default.Code, null, Color(0xFF2563EB)) { onOpenCategory("CODE") },
             CategoryEntry(
                 title = "安全库",
                 rawCount = maxOf(counts.vaultCount, localVaultCount).takeIf { it > 0 },

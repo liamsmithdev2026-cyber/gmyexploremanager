@@ -888,6 +888,19 @@ fun GmyExploreRootApp(
                             onCategoryFilesSynced = { catKey, discovered ->
                                 val cur = storageReport
                                 if (cur != null) {
+                                    if (catKey == "CODE") {
+                                        val enabledExts = CodeLanguageManager.getEnabledExtensions(context)
+                                        val codeMatchedCount = discovered.count { it.extension.lowercase() in enabledExts }
+                                        val merged = (discovered + cur.allIndexedFiles).distinctBy { it.path }
+                                        val updatedCounts = cur.dashboardCounts.copy(tagCount = codeMatchedCount)
+                                        val updatedReport = cur.copy(
+                                            allIndexedFiles = merged,
+                                            dashboardCounts = updatedCounts
+                                        )
+                                        storageReport = updatedReport
+                                        saveCachedStorageReportSnapshot(context, updatedReport)
+                                        return@CategoryBrowserScreen
+                                    }
                                     val targetEnum = when (catKey) {
                                         "IMAGE" -> StorageCategory.IMAGE
                                         "VIDEO" -> StorageCategory.VIDEO
@@ -1438,7 +1451,7 @@ private fun loadCachedStorageReportSnapshot(
                 }
             }
         }
-        val catCached = listOf("VIDEO", "APK", "ARCHIVE", "AUDIO", "DOCUMENT", "IMAGE")
+        val catCached = listOf("VIDEO", "APK", "ARCHIVE", "AUDIO", "DOCUMENT", "IMAGE", "CODE")
             .flatMap { engine.loadCachedCategoryFiles(it) }
         val combined = if (catCached.isNotEmpty()) {
             (catCached + items).distinctBy { it.path }

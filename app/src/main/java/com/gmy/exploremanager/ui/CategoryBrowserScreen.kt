@@ -782,7 +782,8 @@ private fun computeCategoryBundleFast(
     filterSmall: Boolean,
     activeTagFilterId: String?,
     tagLookup: (String) -> Set<String>,
-    apkMetaLookup: (String) -> ParsedApkMetadata?
+    apkMetaLookup: (String) -> ParsedApkMetadata?,
+    codeTargetExtensions: Set<String> = emptySet()
 ): CategoryComputedBundle {
     val base = sourceFiles.filter { item ->
         if (searchKeyword.isNotBlank() && !item.name.contains(searchKeyword, ignoreCase = true)) {
@@ -871,6 +872,7 @@ private fun computeCategoryBundleFast(
                     else -> ext in IMG_CAT_EXTS || ext in VID_CAT_EXTS
                 }
             }
+            "CODE" -> codeTargetExtensions.isNotEmpty() && ext in codeTargetExtensions
             "TAG" -> activeTagFilterId != null && activeTagFilterId in tagLookup(item.path)
             else -> true
         }
@@ -988,17 +990,18 @@ fun CategoryBrowserScreen(
         }
     }
 
-    val title = when (categoryKey) {
+    val effectiveCategoryKey = if (categoryKey == "TAG") "CODE" else categoryKey
+    val title = when (effectiveCategoryKey) {
         "DOCUMENT" -> "文档"
         "ARCHIVE" -> "压缩包"
         "APK" -> "安装包"
         "VIDEO" -> "视频"
         "IMAGE" -> "图片"
         "AUDIO" -> "音频"
-        "TAG" -> "标签"
+        "CODE" -> "代码"
         "SCREENSHOTS" -> "截屏"
         "VAULT" -> "安全库"
-        else -> categoryKey
+        else -> effectiveCategoryKey
     }
 
     val filterTabs = remember(categoryKey) {
@@ -1053,6 +1056,8 @@ fun CategoryBrowserScreen(
     var showTagPickerDialog by remember { mutableStateOf(false) }
     var pendingShareItems by remember { mutableStateOf<List<FileItem>>(emptyList()) }
     var activeTagFilter by remember(categoryKey) { mutableStateOf<FileTagEntry?>(null) }
+    var activeCodeLang by remember(categoryKey) { mutableStateOf<CodeLanguageEntry?>(null) }
+    var showCodeLanguagePicker by remember { mutableStateOf(false) }
     var showCreateTagFromCategory by remember { mutableStateOf(false) }
     var newCategoryTagName by remember { mutableStateOf("") }
     var newCategoryTagColor by remember { mutableStateOf(FileTagManager.presetColors.first()) }
@@ -1106,9 +1111,11 @@ fun CategoryBrowserScreen(
             showCompressZipDialog -> if (!isCompressingZip) showCompressZipDialog = false
             showMoreActionSheet -> showMoreActionSheet = false
             showTagPickerDialog -> showTagPickerDialog = false
+            showCodeLanguagePicker -> showCodeLanguagePicker = false
             detailFileForDialog != null -> detailFileForDialog = null
             selectedApkForSheet != null -> selectedApkForSheet = null
             selectedPaths.isNotEmpty() -> selectedPaths = emptySet()
+            activeCodeLang != null -> activeCodeLang = null
             selectedAlbumPath != null -> selectedAlbumPath = null
             showSearchBar -> {
                 showSearchBar = false
@@ -1120,7 +1127,8 @@ fun CategoryBrowserScreen(
 
     val filterSmall = GmyAppSettings.filterSmallImages
     val tagVer = FileTagManager.tagVersion
-    val apkFilterKey = if (categoryKey == "APK" && filterTabs.isNotEmpty() && selectedTabIndex > 0) apkMetadataMap.size else 0
+    val codeLangVer = CodeLanguageManager.version
+    val apkFilterKey = if (effectiveCategoryKey == "APK" && filterTabs.isNotEmpty() && selectedTabIndex > 0) apkMetadataMap.size else 0
     val tabLabel = filterTabs.getOrNull(selectedTabIndex)
 
     var isRefreshing by remember { mutableStateOf(false) }
@@ -1145,14 +1153,14 @@ fun CategoryBrowserScreen(
     // 六大核心分类（图片/视频/安装包/压缩包/音频/文档）统一静默后台搜索引擎：
     // - 普通打开/轻拉：Download 优先 + 热点目录 + MediaStore（无任何弹窗/提示条，后台静默完成）
     // - 用力下拉刷新（maxPullFraction >= 1.45f）或菜单点全盘深扫：整盘并发细扫（含隐藏目录/老文件/替换文件核验）
-    val supportedPriorityCategories = remember { setOf("IMAGE", "VIDEO", "APK", "ARCHIVE", "AUDIO", "DOCUMENT") }
-    LaunchedEffect(categoryKey, forceRefreshTick) {
-        if (categoryKey in supportedPriorityCategories) {
+    val supportedPriorityCategories = remember { setOf("IMAGE", "VIDEO", "APK", "ARCHIVE", "AUDIO", "DOCUMENT", "CODE") }
+    LaunchedEffect(effectiveCategoryKey, forceRefreshTick, codeLangVer) {
+        if (effectiveCategoryKey in supportedPriorityCategories) {
             val runDeep = pendingDeepScan
             isCategoryScanning = true
             runCatching {
                 StorageAnalyzerEngine(context).streamCategoryFilesPriorityFirst(
-                    categoryKey = categoryKey,
+                    categoryKey = effectiveCategoryKey,
                     deepScan = runDeep
                 ) { batch, finished ->
                     withContext(Dispatchers.Main) {
@@ -1163,7 +1171,7 @@ fun CategoryBrowserScreen(
                             if (runDeep) didDeepScanOnce = true
                             pendingDeepScan = false
                             maxPullFraction = 0f
-                            onCategoryFilesSynced(categoryKey, batch)
+                            onCategoryFilesSynced(effectiveCategoryKey, batch)
                         }
                     }
                 }
@@ -1178,13 +1186,14 @@ fun CategoryBrowserScreen(
         }
     }
 
-    val defaultPrewarmKey = "${categoryKey}_${allFiles.size}_${selectedTabIndex}_${sortMode.name}_${searchKeyword.trim()}_${filterSmall}"
+    val defaultPrewarmKey = "${effectiveCategoryKey}_${allFiles.size}_${selectedTabIndex}_${sortMode.name}_${searchKeyword.trim()}_${filterSmall}"
     val canUseDefaultKey = newlyCreatedFiles.isEmpty() &&
         deletedPaths.isEmpty() &&
         screenshotLocalFiles.isEmpty() &&
         scannedCategoryFiles.isEmpty() &&
         apkFilterKey == 0 &&
-        categoryKey != "TAG"
+        effectiveCategoryKey != "CODE" &&
+        effectiveCategoryKey != "TAG"
 
     var computedBundle by remember(categoryKey, defaultPrewarmKey) {
         mutableStateOf(
@@ -1234,22 +1243,28 @@ fun CategoryBrowserScreen(
 
     LaunchedEffect(
         allFiles, newlyCreatedFiles.size, deletedPaths, screenshotLocalFiles, scannedCategoryFiles, didDeepScanOnce, isCategoryScanning,
-        categoryKey, selectedTabIndex, sortMode, searchKeyword, apkFilterKey,
-        filterSmall, activeTagFilter, tagVer
+        effectiveCategoryKey, selectedTabIndex, sortMode, searchKeyword, apkFilterKey,
+        filterSmall, activeTagFilter, activeCodeLang, tagVer, codeLangVer
     ) {
         val merged = buildMergedCategoryList()
         val activeTagId = activeTagFilter?.id
+        val codeExtsForFilter = if (effectiveCategoryKey == "CODE") {
+            activeCodeLang?.extensions ?: CodeLanguageManager.getEnabledExtensions(context)
+        } else {
+            emptySet()
+        }
         val fresh = withContext(Dispatchers.Default) {
             computeCategoryBundleFast(
                 sourceFiles = merged,
-                categoryKey = categoryKey,
+                categoryKey = effectiveCategoryKey,
                 tabLabel = tabLabel,
                 sortMode = sortMode,
                 searchKeyword = searchKeyword,
                 filterSmall = filterSmall,
                 activeTagFilterId = activeTagId,
                 tagLookup = { path -> FileTagManager.getTagIdsForFile(context, path) },
-                apkMetaLookup = { path -> apkMetadataMap[path] }
+                apkMetaLookup = { path -> apkMetadataMap[path] },
+                codeTargetExtensions = codeExtsForFilter
             )
         }
         computedBundle = fresh
@@ -1416,7 +1431,9 @@ fun CategoryBrowserScreen(
                         } else if (showSearchBar) {
                             showSearchBar = false
                             searchKeyword = ""
-                        } else if (categoryKey == "TAG" && activeTagFilter != null) {
+                        } else if (effectiveCategoryKey == "CODE" && activeCodeLang != null) {
+                            activeCodeLang = null
+                        } else if (effectiveCategoryKey == "TAG" && activeTagFilter != null) {
                             activeTagFilter = null
                         } else {
                             onBack()
@@ -1481,14 +1498,18 @@ fun CategoryBrowserScreen(
                         }
                     } else {
                         Text(
-                            text = if (categoryKey == "TAG" && activeTagFilter != null) activeTagFilter!!.name else title,
+                            text = when {
+                                effectiveCategoryKey == "CODE" && activeCodeLang != null -> activeCodeLang!!.displayName
+                                effectiveCategoryKey == "TAG" && activeTagFilter != null -> activeTagFilter!!.name
+                                else -> title
+                            },
                             color = GmyColors.TextPrimary,
                             fontSize = 20.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.weight(1f)
                         )
                         IconButton(onClick = {
-                            if (categoryKey == "DOCUMENT") {
+                            if (effectiveCategoryKey == "DOCUMENT") {
                                 showDocumentSearchOverlay = true
                             } else {
                                 showSearchBar = true
@@ -1496,15 +1517,15 @@ fun CategoryBrowserScreen(
                         }) {
                             Icon(Icons.Default.Search, contentDescription = "搜索", tint = GmyColors.TextPrimary)
                         }
-                        if (categoryKey == "DOCUMENT") {
+                        if (effectiveCategoryKey == "DOCUMENT") {
                             IconButton(onClick = { showNewDocDialog = true }) {
                                 Icon(Icons.Default.NoteAdd, contentDescription = "新建文档", tint = GmyColors.TextPrimary)
                             }
-                        } else if (categoryKey == "TAG" && activeTagFilter == null) {
-                            IconButton(onClick = { showCreateTagFromCategory = true }) {
-                                Icon(Icons.Default.Add, contentDescription = "新建标签", tint = GmyColors.TextPrimary)
+                        } else if (effectiveCategoryKey == "CODE" && activeCodeLang == null) {
+                            IconButton(onClick = { showCodeLanguagePicker = true }) {
+                                Icon(Icons.Default.Add, contentDescription = "添加代码语言", tint = GmyColors.TextPrimary)
                             }
-                        } else if (categoryKey == "ARCHIVE") {
+                        } else if (effectiveCategoryKey == "ARCHIVE") {
                             IconButton(onClick = { showArchiveSettingsDialog = true }) {
                                 Icon(Icons.Default.Settings, contentDescription = "压缩包设置", tint = GmyColors.TextPrimary)
                             }
@@ -1746,6 +1767,21 @@ fun CategoryBrowserScreen(
             val latestApplyRectSelection by rememberUpdatedState(applyRectSelectionAt)
             val latestVisibleCellBounds by rememberUpdatedState(visibleCellBounds)
 
+            val enabledCodeLangs = remember(effectiveCategoryKey, codeLangVer) {
+                if (effectiveCategoryKey == "CODE") CodeLanguageManager.getEnabledLanguages(context) else emptyList()
+            }
+            val codeCountsByExt = remember(effectiveCategoryKey, mergedFiles) {
+                if (effectiveCategoryKey != "CODE") emptyMap()
+                else {
+                    val map = HashMap<String, Int>()
+                    for (item in mergedFiles) {
+                        val ext = item.extension.lowercase()
+                        map[ext] = (map[ext] ?: 0) + 1
+                    }
+                    map
+                }
+            }
+
             PullToRefreshBox(
                 state = pullRefreshState,
                 isRefreshing = isRefreshing,
@@ -1853,16 +1889,16 @@ fun CategoryBrowserScreen(
                     .padding(horizontal = if (isVisualMediaGrid) 2.dp else 16.dp),
                 verticalArrangement = Arrangement.spacedBy(if (isVisualMediaGrid) 2.dp else 10.dp)
             ) {
-                if (categoryKey == "TAG" && activeTagFilter == null) {
-                    val allTags = FileTagManager.getAllTags(context)
-                    val visibleTags = if (searchKeyword.isBlank()) allTags else allTags.filter { it.name.contains(searchKeyword, ignoreCase = true) }
-                    items(visibleTags, key = { it.id }) { tag ->
-                        val count = remember(tagVer, tag.id) { FileTagManager.getCountForTag(context, tag.id) }
+                if (effectiveCategoryKey == "CODE" && activeCodeLang == null && searchKeyword.isBlank()) {
+                    items(enabledCodeLangs, key = { it.id }) { lang ->
+                        val count = remember(codeCountsByExt, lang.id) {
+                            lang.extensions.sumOf { codeCountsByExt[it] ?: 0 }
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
-                                .clickable { activeTagFilter = tag }
+                                .clickable { activeCodeLang = lang }
                                 .padding(vertical = 14.dp, horizontal = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
@@ -1875,9 +1911,12 @@ fun CategoryBrowserScreen(
                                     modifier = Modifier
                                         .size(11.dp)
                                         .clip(CircleShape)
-                                        .background(Color(tag.colorHex))
+                                        .background(Color(lang.colorHex))
                                 )
-                                Text(tag.name, color = GmyColors.TextPrimary, fontSize = 16.sp)
+                                Column {
+                                    Text(lang.displayName, color = GmyColors.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                                    Text(lang.subtitle, color = GmyColors.TextSecondary, fontSize = 12.sp)
+                                }
                             }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -3643,6 +3682,177 @@ fun CategoryBrowserScreen(
                 statusBanner = "标签已更新"
             }
         )
+    }
+
+    if (showCodeLanguagePicker) {
+        val allLangs = remember(codeLangVer) { CodeLanguageManager.getAllAvailableLanguages(context) }
+        var draftEnabledIds by remember(showCodeLanguagePicker, codeLangVer) {
+            mutableStateOf(CodeLanguageManager.getEnabledLanguageIds(context))
+        }
+        var customExtInput by remember { mutableStateOf("") }
+        val extCounts = remember(mergedFiles) {
+            val map = HashMap<String, Int>()
+            for (item in mergedFiles) {
+                val ext = item.extension.lowercase()
+                map[ext] = (map[ext] ?: 0) + 1
+            }
+            map
+        }
+        Dialog(
+            onDismissRequest = { showCodeLanguagePicker = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                color = GmyColors.AmoledBlack,
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "取消",
+                            color = GmyColors.TextSecondary,
+                            fontSize = 15.sp,
+                            modifier = Modifier.clickable { showCodeLanguagePicker = false }.padding(4.dp)
+                        )
+                        Text(
+                            text = "选择代码语言",
+                            color = GmyColors.TextPrimary,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "完成",
+                            color = GmyColors.AmberGold,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable {
+                                CodeLanguageManager.setEnabledLanguageIds(context, draftEnabledIds)
+                                showCodeLanguagePicker = false
+                                forceRefreshTick++
+                            }.padding(4.dp)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "已勾选 ${draftEnabledIds.size} 种语言（默认 .c/.cpp/.kt/.java/.html）",
+                            color = GmyColors.TextSecondary,
+                            fontSize = 12.sp
+                        )
+                        Text(
+                            text = "恢复默认",
+                            color = GmyColors.AmberGold,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.clickable {
+                                draftEnabledIds = CodeLanguageManager.defaultLanguageIds.toSet()
+                            }.padding(4.dp)
+                        )
+                    }
+
+                    // 自定义扩展名添加栏
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = customExtInput,
+                            onValueChange = { customExtInput = it },
+                            singleLine = true,
+                            placeholder = { Text("添加自定义扩展名，如 .zig / .m", fontSize = 13.sp) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = {
+                                val added = CodeLanguageManager.addCustomExtension(context, customExtInput)
+                                if (added != null) {
+                                    draftEnabledIds = draftEnabledIds + added.id
+                                    customExtInput = ""
+                                    statusBanner = "已添加代码类型：${added.displayName}"
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = GmyColors.AmberGold, contentColor = Color.Black),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("添加", fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    LazyColumn(
+                        modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        items(allLangs, key = { it.id }) { lang ->
+                            val isChecked = lang.id in draftEnabledIds
+                            val fileCount = remember(extCounts, lang.id) {
+                                lang.extensions.sumOf { extCounts[it] ?: 0 }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        draftEnabledIds = if (isChecked) {
+                                            if (draftEnabledIds.size > 1) draftEnabledIds - lang.id else draftEnabledIds
+                                        } else {
+                                            draftEnabledIds + lang.id
+                                        }
+                                    }
+                                    .padding(vertical = 10.dp, horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Checkbox(
+                                        checked = isChecked,
+                                        onCheckedChange = {
+                                            draftEnabledIds = if (isChecked) {
+                                                if (draftEnabledIds.size > 1) draftEnabledIds - lang.id else draftEnabledIds
+                                            } else {
+                                                draftEnabledIds + lang.id
+                                            }
+                                        },
+                                        colors = CheckboxDefaults.colors(
+                                            checkedColor = GmyColors.AmberGold,
+                                            uncheckedColor = GmyColors.TextSecondary,
+                                            checkmarkColor = Color.Black
+                                        ),
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(11.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(lang.colorHex))
+                                    )
+                                    Column {
+                                        Text(lang.displayName, color = GmyColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                                        Text(lang.subtitle, color = GmyColors.TextSecondary, fontSize = 12.sp)
+                                    }
+                                }
+                                Text("${fileCount}项", color = GmyColors.TextSecondary, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if (showCreateTagFromCategory) {
