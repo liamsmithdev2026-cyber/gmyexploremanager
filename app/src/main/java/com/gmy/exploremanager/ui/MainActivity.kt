@@ -290,6 +290,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (localSendInitialized) {
+            localSendEngine.autoStartIfAllowed()
+        }
         AppPrivacyDownloadWatcher.triggerImmediateSweep(applicationContext)
         // 回到应用前台时：
         // 若桌面悬浮窗是音乐小小模式，交还给应用内音乐小小模式（保持音乐不断播放）；
@@ -1280,17 +1283,27 @@ fun GmyExploreRootApp(
             )
         }
 
-        // 全局挂载跨设备传输接收弹窗：即使接收端当前停留在文件主页或分类页，也能毫秒级弹出「是否接收文件」确认框
+        // 全局挂载跨设备传输服务自动常驻 + 静默接收刷新 + 手动确认弹窗（停留在任意页面都能随时接收电脑传来的文件）
+        val globalLsEngine = remember { localSendEngineProvider() }
+        LaunchedEffect(Unit) {
+            kotlinx.coroutines.delay(180L)
+            globalLsEngine.autoStartIfAllowed()
+        }
+        val lastSilentFile by globalLsEngine.lastSilentReceivedFile.collectAsState()
+        LaunchedEffect(lastSilentFile?.id) {
+            if (lastSilentFile != null) {
+                mediaRefreshTick++
+            }
+        }
         if (currentRoute != GmyRoute.LOCALSEND_RADAR) {
-            val lsEngine = remember { localSendEngineProvider() }
-            val globalPendingApproval by lsEngine.pendingApprovalRequest.collectAsState()
-            val globalSaveDir by lsEngine.receiveSaveDir.collectAsState()
+            val globalPendingApproval by globalLsEngine.pendingApprovalRequest.collectAsState()
+            val globalSaveDir by globalLsEngine.receiveSaveDir.collectAsState()
             globalPendingApproval?.let { req ->
                 com.gmy.exploremanager.feature.localsend.LocalSendIncomingApprovalDialog(
                     req = req,
                     receiveSaveDir = globalSaveDir,
                     onRespond = { accepted, selectedIds, savePath ->
-                        lsEngine.respondToIncomingApproval(accepted, selectedIds, savePath)
+                        globalLsEngine.respondToIncomingApproval(accepted, selectedIds, savePath)
                     }
                 )
             }

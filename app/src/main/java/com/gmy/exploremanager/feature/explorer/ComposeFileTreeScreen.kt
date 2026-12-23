@@ -2006,7 +2006,9 @@ fun ComposeFileTreeScreen(
                         }
                     }
 
-                    // 第二行：加密（安全库）、详细信息（对齐 4 格网格）
+                    // 第二行：加密（安全库）、详细信息、图片复制到剪贴板（对齐 4 格网格）
+                    val isSingleImageTree = isSingle && !firstSelectedFile.isDirectory &&
+                        firstSelectedFile.extension.lowercase() in setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif")
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
@@ -2029,7 +2031,31 @@ fun ComposeFileTreeScreen(
                             showMoreSheet = false
                             showDetailsDialog = true
                         }
-                        Spacer(modifier = Modifier.weight(2f))
+                        if (isSingleImageTree) {
+                            MoreGridItem(
+                                label = "复制图片",
+                                icon = Icons.Default.ContentPaste,
+                                enabled = true,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                showMoreSheet = false
+                                val ok = runCatching {
+                                    val uri = androidx.core.content.FileProvider.getUriForFile(
+                                        context,
+                                        "${context.packageName}.fileprovider",
+                                        firstSelectedFile
+                                    )
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                    cm.setPrimaryClip(android.content.ClipData.newUri(context.contentResolver, firstSelectedFile.name, uri))
+                                    true
+                                }.getOrDefault(false)
+                                operationBanner = if (ok) "已复制图片到系统剪贴板" else "复制到剪贴板失败"
+                                selectedPaths = emptySet()
+                            }
+                            Spacer(modifier = Modifier.weight(1f))
+                        } else {
+                            Spacer(modifier = Modifier.weight(2f))
+                        }
                     }
                 }
             }

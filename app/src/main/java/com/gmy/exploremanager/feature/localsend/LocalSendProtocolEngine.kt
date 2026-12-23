@@ -142,7 +142,7 @@ class LocalSendProtocolEngine(context: Context) {
     val encryptionEnabled: StateFlow<Boolean> = _encryptionEnabled
 
     private val _quickSaveEnabled = MutableStateFlow(
-        settingsPrefs.getBoolean("quick_save_enabled", false)
+        settingsPrefs.getBoolean("quick_save_silent_v2", true)
     )
     val quickSaveEnabled: StateFlow<Boolean> = _quickSaveEnabled
 
@@ -238,6 +238,9 @@ class LocalSendProtocolEngine(context: Context) {
 
     private val _lastReceivedMessage = MutableStateFlow<Pair<String, String>?>(null)
     val lastReceivedMessage: StateFlow<Pair<String, String>?> = _lastReceivedMessage
+
+    private val _lastSilentReceivedFile = MutableStateFlow<TransferHistoryRecord?>(null)
+    val lastSilentReceivedFile: StateFlow<TransferHistoryRecord?> = _lastSilentReceivedFile
 
     private var multicastLock: WifiManager.MulticastLock? = null
     private var httpServer: LocalSendHttpServer? = null
@@ -702,7 +705,10 @@ class LocalSendProtocolEngine(context: Context) {
     fun setQuickSaveEnabled(enabled: Boolean) {
         _quickSaveEnabled.value = enabled
         _requireReceiveConfirmation.value = !enabled
-        settingsPrefs.edit().putBoolean("quick_save_enabled", enabled).apply()
+        settingsPrefs.edit()
+            .putBoolean("quick_save_enabled", enabled)
+            .putBoolean("quick_save_silent_v2", enabled)
+            .apply()
     }
 
     fun setQuickSaveFavoritesEnabled(enabled: Boolean) {
@@ -1239,9 +1245,23 @@ class LocalSendProtocolEngine(context: Context) {
     }
 
     /**
+     * 应用启动或回到前台时自动拉起跨设备接收服务（除非用户在设置里手动点击了停止服务器），
+     * 确保用户在首页/图片/文档/全盘存储等任意页面浏览时，电脑也能随时无感发送并自动保存文件。
+     */
+    fun autoStartIfAllowed() {
+        if (settingsPrefs.getBoolean("server_manually_stopped", false)) return
+        if (multicastJob?.isActive == true && httpServer != null && _isServerOnline.value) {
+            announcePresenceNow()
+            return
+        }
+        startDiscovery()
+    }
+
+    /**
      * 启动完整的 LocalSend 服务端 + 蓝牙 RFCOMM 跨网接收服务端 + 收藏夹探测 + UDP 多播监听 + 蓝牙已配对加载
      */
     fun startDiscovery() {
+        settingsPrefs.edit().putBoolean("server_manually_stopped", false).apply()
         // 严格同步系统蓝牙真实开关状态（蓝牙关闭时自动清理所有蓝牙项，绝不残留）
         if (syncBluetoothSystemState()) {
             loadBondedBluetoothDevices()
@@ -1298,8 +1318,16 @@ class LocalSendProtocolEngine(context: Context) {
                                 if (_saveToHistoryEnabled.value) {
                                     _transferHistory.value = listOf(record) + _transferHistory.value
                                 }
+                                _lastSilentReceivedFile.value = record
                                 runCatching {
                                     MediaScannerConnection.scanFile(appContext, arrayOf(record.filePath), null, null)
+                                }
+                                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                    android.widget.Toast.makeText(
+                                        appContext,
+                                        "已无感保存：${record.fileName}",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
                                 }
                             },
                             receivePinProvider = { _receivePinCode.value },
@@ -2434,7 +2462,10 @@ class LocalSendProtocolEngine(context: Context) {
         _activeTransfer.value = null
     }
 
-    fun stopDiscovery() {
+    fun stopDiscovery(userManual: Boolean = false) {
+        if (userManual) {
+            settingsPrefs.edit().putBoolean("server_manually_stopped", true).apply()
+        }
         isGlobalListeningActive = false
         // 退出时发送离线广播，通知对端立即移除自己
         scope.launch {

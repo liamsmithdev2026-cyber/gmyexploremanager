@@ -991,6 +991,10 @@ fun CategoryBrowserScreen(
     }
 
     val effectiveCategoryKey = if (categoryKey == "TAG") "CODE" else categoryKey
+    val codeLangVer = CodeLanguageManager.version
+    val enabledCodeLangs = remember(effectiveCategoryKey, codeLangVer) {
+        if (effectiveCategoryKey == "CODE") CodeLanguageManager.getEnabledLanguages(context) else emptyList()
+    }
     val title = when (effectiveCategoryKey) {
         "DOCUMENT" -> "文档"
         "ARCHIVE" -> "压缩包"
@@ -1004,9 +1008,10 @@ fun CategoryBrowserScreen(
         else -> effectiveCategoryKey
     }
 
-    val filterTabs = remember(categoryKey) {
-        when (categoryKey) {
+    val filterTabs = remember(effectiveCategoryKey, enabledCodeLangs) {
+        when (effectiveCategoryKey) {
             "DOCUMENT" -> listOf("全部", "PDF", "DOC", "XLS", "PPT", "TXT", "MD")
+            "CODE" -> listOf("全部") + enabledCodeLangs.map { it.displayName }
             "ARCHIVE" -> listOf("全部", "ZIP", "RAR", "7Z", "其他")
             "AUDIO" -> listOf("全部", "MP3", "M4A", "AWB", "AMR", "FLAC", "WAV", "其他")
             "VIDEO" -> listOf("全部", "下载目录", "相册/相机", "微信/QQ")
@@ -1017,7 +1022,12 @@ fun CategoryBrowserScreen(
         }
     }
 
-    var selectedTabIndex by remember(categoryKey) { mutableIntStateOf(0) }
+    var selectedTabIndex by remember(effectiveCategoryKey) { mutableIntStateOf(0) }
+    LaunchedEffect(filterTabs.size) {
+        if (selectedTabIndex >= filterTabs.size) {
+            selectedTabIndex = 0
+        }
+    }
     var sortMode by remember { mutableStateOf(CategorySortMode.TIME_DESC) }
     var showSortMenu by remember { mutableStateOf(false) }
     var isGridMode by remember(categoryKey) { mutableStateOf(categoryKey == "IMAGE") }
@@ -1127,7 +1137,6 @@ fun CategoryBrowserScreen(
 
     val filterSmall = GmyAppSettings.filterSmallImages
     val tagVer = FileTagManager.tagVersion
-    val codeLangVer = CodeLanguageManager.version
     val apkFilterKey = if (effectiveCategoryKey == "APK" && filterTabs.isNotEmpty() && selectedTabIndex > 0) apkMetadataMap.size else 0
     val tabLabel = filterTabs.getOrNull(selectedTabIndex)
 
@@ -1244,12 +1253,17 @@ fun CategoryBrowserScreen(
     LaunchedEffect(
         allFiles, newlyCreatedFiles.size, deletedPaths, screenshotLocalFiles, scannedCategoryFiles, didDeepScanOnce, isCategoryScanning,
         effectiveCategoryKey, selectedTabIndex, sortMode, searchKeyword, apkFilterKey,
-        filterSmall, activeTagFilter, activeCodeLang, tagVer, codeLangVer
+        filterSmall, activeTagFilter, tagVer, codeLangVer, enabledCodeLangs
     ) {
         val merged = buildMergedCategoryList()
         val activeTagId = activeTagFilter?.id
         val codeExtsForFilter = if (effectiveCategoryKey == "CODE") {
-            activeCodeLang?.extensions ?: CodeLanguageManager.getEnabledExtensions(context)
+            if (selectedTabIndex <= 0) {
+                enabledCodeLangs.flatMap { it.extensions }.toSet()
+            } else {
+                enabledCodeLangs.getOrNull(selectedTabIndex - 1)?.extensions
+                    ?: enabledCodeLangs.flatMap { it.extensions }.toSet()
+            }
         } else {
             emptySet()
         }
@@ -1521,7 +1535,7 @@ fun CategoryBrowserScreen(
                             IconButton(onClick = { showNewDocDialog = true }) {
                                 Icon(Icons.Default.NoteAdd, contentDescription = "新建文档", tint = GmyColors.TextPrimary)
                             }
-                        } else if (effectiveCategoryKey == "CODE" && activeCodeLang == null) {
+                        } else if (effectiveCategoryKey == "CODE") {
                             IconButton(onClick = { showCodeLanguagePicker = true }) {
                                 Icon(Icons.Default.Add, contentDescription = "添加代码语言", tint = GmyColors.TextPrimary)
                             }
@@ -1552,9 +1566,9 @@ fun CategoryBrowserScreen(
                 }
             }
 
-            // 3. 琥珀金动态下划线筛选 Tab 栏（宽 28dp，高 3dp，弹簧动画过渡；多标签如音频支持横向平滑滚动）
+            // 3. 琥珀金动态下划线筛选 Tab 栏（宽 28dp，高 3dp，弹簧动画过渡；代码与音频等支持横向平滑滚动）
             if (filterTabs.isNotEmpty()) {
-                val isScrollableTabs = filterTabs.size > 7
+                val isScrollableTabs = filterTabs.size > 7 || effectiveCategoryKey == "CODE"
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1767,21 +1781,6 @@ fun CategoryBrowserScreen(
             val latestApplyRectSelection by rememberUpdatedState(applyRectSelectionAt)
             val latestVisibleCellBounds by rememberUpdatedState(visibleCellBounds)
 
-            val enabledCodeLangs = remember(effectiveCategoryKey, codeLangVer) {
-                if (effectiveCategoryKey == "CODE") CodeLanguageManager.getEnabledLanguages(context) else emptyList()
-            }
-            val codeCountsByExt = remember(effectiveCategoryKey, mergedFiles) {
-                if (effectiveCategoryKey != "CODE") emptyMap()
-                else {
-                    val map = HashMap<String, Int>()
-                    for (item in mergedFiles) {
-                        val ext = item.extension.lowercase()
-                        map[ext] = (map[ext] ?: 0) + 1
-                    }
-                    map
-                }
-            }
-
             PullToRefreshBox(
                 state = pullRefreshState,
                 isRefreshing = isRefreshing,
@@ -1889,50 +1888,7 @@ fun CategoryBrowserScreen(
                     .padding(horizontal = if (isVisualMediaGrid) 2.dp else 16.dp),
                 verticalArrangement = Arrangement.spacedBy(if (isVisualMediaGrid) 2.dp else 10.dp)
             ) {
-                if (effectiveCategoryKey == "CODE" && activeCodeLang == null && searchKeyword.isBlank()) {
-                    items(enabledCodeLangs, key = { it.id }) { lang ->
-                        val count = remember(codeCountsByExt, lang.id) {
-                            lang.extensions.sumOf { codeCountsByExt[it] ?: 0 }
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { activeCodeLang = lang }
-                                .padding(vertical = 14.dp, horizontal = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(16.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(11.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(lang.colorHex))
-                                )
-                                Column {
-                                    Text(lang.displayName, color = GmyColors.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Medium)
-                                    Text(lang.subtitle, color = GmyColors.TextSecondary, fontSize = 12.sp)
-                                }
-                            }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text("${count}项", color = GmyColors.TextSecondary, fontSize = 13.sp)
-                                Icon(
-                                    Icons.Default.KeyboardArrowRight,
-                                    contentDescription = null,
-                                    tint = GmyColors.TextSecondary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-                    }
-                } else if (categoryKey == "IMAGE" && selectedTabIndex == 1 && selectedAlbumPath == null) {
+                if (categoryKey == "IMAGE" && selectedTabIndex == 1 && selectedAlbumPath == null) {
                     items(albumGroups, key = { it.first }) { (dirPath, albumTitle, albumImages) ->
                         val coverFile = albumImages.first()
                         val coverReq = remember(coverFile.path) {
@@ -2550,6 +2506,8 @@ fun CategoryBrowserScreen(
 
         if (showMoreActionSheet && selectedPaths.isNotEmpty()) {
             val isSingle = selectedPaths.size == 1
+            val singleSelectedItem = if (isSingle) filteredFiles.firstOrNull { it.path in selectedPaths } else null
+            val isSingleImage = singleSelectedItem != null && singleSelectedItem.extension.lowercase() in IMG_CAT_EXTS
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -2610,9 +2568,31 @@ fun CategoryBrowserScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceEvenly
                             ) {
-                                CatCapsuleBtn("标签", Icons.Default.Label, enabled = true) {
-                                    showMoreActionSheet = false
-                                    showTagPickerDialog = true
+                                if (effectiveCategoryKey in setOf("IMAGE", "SCREENSHOTS") || isSingleImage) {
+                                    CatCapsuleBtn("复制图片", Icons.Default.ContentPaste, enabled = isSingleImage) {
+                                        val imgFile = singleSelectedItem?.let { File(it.path) }
+                                        showMoreActionSheet = false
+                                        if (imgFile != null && imgFile.exists()) {
+                                            val ok = runCatching {
+                                                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", imgFile)
+                                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                                cm.setPrimaryClip(android.content.ClipData.newUri(context.contentResolver, imgFile.name, uri))
+                                                true
+                                            }.getOrDefault(false)
+                                            statusBanner = if (ok) "已复制图片到系统剪贴板" else "复制图片到剪贴板失败"
+                                            android.widget.Toast.makeText(
+                                                context,
+                                                if (ok) "已复制图片到剪贴板" else "复制到剪贴板失败",
+                                                android.widget.Toast.LENGTH_SHORT
+                                            ).show()
+                                            selectedPaths = emptySet()
+                                        }
+                                    }
+                                } else {
+                                    CatCapsuleBtn("标签", Icons.Default.Label, enabled = true) {
+                                        showMoreActionSheet = false
+                                        showTagPickerDialog = true
+                                    }
                                 }
                                 CatCapsuleBtn("详细信息", Icons.Default.Info, enabled = isSingle) {
                                     val first = filteredFiles.firstOrNull { it.path in selectedPaths }

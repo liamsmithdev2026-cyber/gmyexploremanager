@@ -1454,7 +1454,7 @@ fun LocalSendScreen(
                                 )
 
                                 LocalSendSwitchRow(
-                                    label = "快速保存",
+                                    label = "快速保存（无感自动保存）",
                                     checked = quickSaveEnabled,
                                     onCheckedChange = { engine.setQuickSaveEnabled(it) }
                                 )
@@ -1560,7 +1560,7 @@ fun LocalSendScreen(
                                             IconButton(
                                                 onClick = {
                                                     if (isServerOnline) {
-                                                        engine.stopDiscovery()
+                                                        engine.stopDiscovery(userManual = true)
                                                         Toast.makeText(context, "服务器已停止", Toast.LENGTH_SHORT).show()
                                                     }
                                                 },
