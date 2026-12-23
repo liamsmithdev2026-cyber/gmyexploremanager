@@ -218,17 +218,6 @@ import kotlin.math.roundToInt
  *    - 字体与排版、辅助显示（行号、固定行号、自动换行箭头 `↙`、空白符号、隐藏单空格、ASCII/Unicode 特殊字符）、
  *      缩进（自动缩进、制表符缩进、制表符大小、缩进参考线）、语法与补全、工具与手势（含放大镜与双指缩放）、大文件处理、编辑偏好。
  */
-data class ParsedExcelSheet(
-    val sheetName: String,
-    val rows: List<List<String>>
-)
-
-data class ParsedPptSlide(
-    val slideNumber: Int,
-    val title: String,
-    val bullets: List<String>
-)
-
 // ============================================================================
 // 全局多文档文本编辑器会话与「右侧最小化悬浮窗」状态管理器
 // ============================================================================
@@ -305,9 +294,6 @@ class EditorDocumentSession(
 }
 
 object GmyDocumentFastCache {
-    val wordPagesCache = ConcurrentHashMap<String, Pair<Long, List<String>>>()
-    val excelSheetsCache = ConcurrentHashMap<String, Pair<Long, List<ParsedExcelSheet>>>()
-    val pptSlidesCache = ConcurrentHashMap<String, Pair<Long, List<ParsedPptSlide>>>()
     val pdfPageCountCache = ConcurrentHashMap<String, Pair<Long, Int>>()
     val pdfPageTextsCache = ConcurrentHashMap<String, Pair<Long, List<String>>>()
     val mdBlocksCache = ConcurrentHashMap<String, List< Any >>()
@@ -764,9 +750,12 @@ data class EditorFormatBadgeVisual(
 fun resolveEditorFormatVisual(extension: String): EditorFormatBadgeVisual {
     return when (extension.lowercase()) {
         "pdf" -> EditorFormatBadgeVisual("PDF", Color(0xFFDC2626), Color(0xFF991B1B), "lines")
-        "doc", "docx" -> EditorFormatBadgeVisual("DOC", Color(0xFF2563EB), Color(0xFF1E40AF), "lines")
-        "xls", "xlsx", "csv" -> EditorFormatBadgeVisual("XLS", Color(0xFF16A34A), Color(0xFF166534), "lines")
-        "ppt", "pptx" -> EditorFormatBadgeVisual("PPT", Color(0xFFEA580C), Color(0xFF9A3412), "lines")
+        "doc", "docx", "docm", "dot", "dotx", "dotm", "odt", "fodt", "ott", "rtf", "pages" ->
+            EditorFormatBadgeVisual("DOC", Color(0xFF2563EB), Color(0xFF1E40AF), "lines")
+        "xls", "xlsx", "xlsm", "xlt", "xltx", "ods", "fods", "ots", "csv", "numbers" ->
+            EditorFormatBadgeVisual("XLS", Color(0xFF16A34A), Color(0xFF166534), "lines")
+        "ppt", "pptx", "pptm", "pot", "potx", "pps", "ppsx", "odp", "fodp", "otp", "odg", "key" ->
+            EditorFormatBadgeVisual("PPT", Color(0xFFEA580C), Color(0xFF9A3412), "lines")
         "mp4", "mkv", "mov", "avi", "webm", "flv", "ts", "m4v" -> EditorFormatBadgeVisual("VID", Color(0xFFE11D48), Color(0xFF9F1239), "lines")
         "md", "markdown" -> EditorFormatBadgeVisual("MD", Color(0xFF7C3AED), Color(0xFF5B21B6), "markdown")
         "c", "h" -> EditorFormatBadgeVisual("C", Color(0xFF2563EB), Color(0xFF1E40AF), "code")
@@ -3840,7 +3829,7 @@ class MtEditorSettingsState(private val prefs: android.content.SharedPreferences
 }
 
 // ============================================================================
-// 主入口：GanderDocumentViewerScreen
+// 主入口：GanderDocumentViewerScreen（PDF 原生 MJ 引擎 / Office -> OpenDocument.droid / 文本 -> MT 编辑器）
 // ============================================================================
 @Composable
 fun GanderDocumentViewerScreen(
@@ -3853,11 +3842,19 @@ fun GanderDocumentViewerScreen(
     }
     var csvTableMode by remember(fileItem.path) { mutableStateOf(false) }
 
-    // 除 PDF / Word / Excel / PPT 之外的所有文本、代码、Markdown 格式统一进入 1:1 MT 风格文本编辑器
-    val isOfficeOrPdf = ext in setOf("pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt") ||
-        (ext == "csv" && csvTableMode)
+    // 1. 全部 Office / ODF / RTF / iWork 与 CSV 表格模式统一交由 OpenDocument.droid (odr-core-android) 引擎处理
+    if (OpenDocumentOfficeEngine.isOfficeExtension(ext) || (ext == "csv" && csvTableMode)) {
+        OpenDocumentOfficeViewerScreen(
+            fileItem = fileItem,
+            onBack = onBack,
+            onShareViaLocalSend = onShareViaLocalSend,
+            onSwitchCsvToSource = if (ext == "csv") ({ csvTableMode = false }) else null
+        )
+        return
+    }
 
-    if (!isOfficeOrPdf) {
+    // 2. 除 PDF 外的文本、代码、Markdown 格式统一进入 1:1 MT 风格文本编辑器
+    if (ext != "pdf") {
         MtStyleTextCodeEditorScreen(
             initialFileItem = fileItem,
             onBack = onBack,
@@ -3867,6 +3864,7 @@ fun GanderDocumentViewerScreen(
         return
     }
 
+    // 3. PDF 保留既有原生矢量 MJ PDF 引擎 (PdfiumAndroid + AndroidPdfViewer)
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("gmy_gander_reading_progress", Context.MODE_PRIVATE) }
@@ -3881,12 +3879,8 @@ fun GanderDocumentViewerScreen(
     }
     var isPdfGridOverview by remember { mutableStateOf(false) }
     var isImmersiveFullscreen by remember { mutableStateOf(false) }
-    var isWordDesktopMode by remember { mutableStateOf(false) }
-    var showWordMoreSheet by remember { mutableStateOf(false) }
-    var showWordAnnotations by remember { mutableStateOf(true) }
-    var wordBookmarks by remember { mutableStateOf(setOf<Int>()) }
-    var pdfScale by remember { mutableFloatStateOf(1f) }
-    var pdfOffset by remember { mutableStateOf(Offset.Zero) }
+    var showPdfMoreSheet by remember { mutableStateOf(false) }
+    var pdfBookmarks by remember { mutableStateOf(setOf<Int>()) }
     var viewerBanner by remember { mutableStateOf<String?>(null) }
     var showSearchBar by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
@@ -3911,62 +3905,21 @@ fun GanderDocumentViewerScreen(
         mutableStateOf(if (hit != null && hit.first == fileMod) hit.second else emptyList())
     }
     var currentPdfBitmapForPip by remember(fileItem.path) { mutableStateOf<Bitmap?>(null) }
-    var wordPages by remember(fileItem.path) {
-        val hit = GmyDocumentFastCache.wordPagesCache[fileItem.path]
-        mutableStateOf(if (hit != null && hit.first == fileMod) hit.second else emptyList())
-    }
-    var excelSheets by remember(fileItem.path) {
-        val hit = GmyDocumentFastCache.excelSheetsCache[fileItem.path]
-        mutableStateOf(if (hit != null && hit.first == fileMod) hit.second else emptyList())
-    }
-    var selectedSheetIndex by remember { mutableIntStateOf(0) }
-    var pptSlides by remember(fileItem.path) {
-        val hit = GmyDocumentFastCache.pptSlidesCache[fileItem.path]
-        mutableStateOf(if (hit != null && hit.first == fileMod) hit.second else emptyList())
-    }
-    var isLoading by remember(fileItem.path) {
-        val alreadyCached = when (ext) {
-            "pdf" -> pdfTotalPages > 0
-            "docx", "doc" -> wordPages.isNotEmpty()
-            "xlsx", "xls", "csv" -> excelSheets.isNotEmpty()
-            "pptx", "ppt" -> pptSlides.isNotEmpty()
-            else -> false
-        }
-        mutableStateOf(!alreadyCached)
-    }
+    var isLoading by remember(fileItem.path) { mutableStateOf(pdfTotalPages <= 0) }
     var currentSearchHitIdx by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(fileItem.path, ext) {
+    LaunchedEffect(fileItem.path) {
         GmyTextEditorSessionManager.isMinimized = false
         if (isLoading) {
             withContext(Dispatchers.IO) {
-                when (ext) {
-                    "pdf" -> {
-                        val hit = GmyDocumentFastCache.pdfPageCountCache[fileItem.path]
-                        if (hit != null && hit.first == fileMod && hit.second > 0) {
-                            pdfTotalPages = hit.second
-                        }
-                    }
-                    "docx", "doc" -> {
-                        val parsed = parseWordPagesOffline(fileObj)
-                        wordPages = parsed
-                        GmyDocumentFastCache.wordPagesCache[fileItem.path] = fileMod to parsed
-                    }
-                    "xlsx", "xls", "csv" -> {
-                        val parsed = parseExcelOrCsvOffline(fileObj)
-                        excelSheets = parsed
-                        GmyDocumentFastCache.excelSheetsCache[fileItem.path] = fileMod to parsed
-                    }
-                    "pptx", "ppt" -> {
-                        val parsed = parsePptxSlidesOffline(fileObj)
-                        pptSlides = parsed
-                        GmyDocumentFastCache.pptSlidesCache[fileItem.path] = fileMod to parsed
-                    }
+                val hit = GmyDocumentFastCache.pdfPageCountCache[fileItem.path]
+                if (hit != null && hit.first == fileMod && hit.second > 0) {
+                    pdfTotalPages = hit.second
                 }
             }
             isLoading = false
         }
-        if (ext == "pdf" && pdfPageTexts.isEmpty() && pdfTotalPages > 0) {
+        if (pdfPageTexts.isEmpty() && pdfTotalPages > 0) {
             withContext(Dispatchers.IO) {
                 val extracted = extractPdfPageTextsOffline(fileObj, pdfTotalPages)
                 pdfPageTexts = extracted
@@ -3975,8 +3928,8 @@ fun GanderDocumentViewerScreen(
         }
     }
 
-    // 实时统计全文搜索匹配总数及所在页/行索引（支持 PDF / Word / Excel / PPT）
-    val searchMatchSummary = remember(searchQuery, ext, pdfPageTexts, wordPages, excelSheets, selectedSheetIndex, pptSlides) {
+    // 实时统计 PDF 全文搜索匹配总数及所在页索引
+    val searchMatchSummary = remember(searchQuery, pdfPageTexts) {
         if (searchQuery.isBlank()) {
             Triple(0, emptyList<Int>(), emptyMap<Int, Int>())
         } else {
@@ -3984,87 +3937,23 @@ fun GanderDocumentViewerScreen(
             var totalHits = 0
             val matchedPageIndices = mutableListOf<Int>()
             val perPageCounts = mutableMapOf<Int, Int>()
-            when (ext) {
-                "pdf" -> {
-                    pdfPageTexts.forEachIndexed { idx, txt ->
-                        val cnt = countSubstringOccurrences(txt.lowercase(), q)
-                        if (cnt > 0) {
-                            totalHits += cnt
-                            matchedPageIndices.add(idx)
-                            perPageCounts[idx] = cnt
-                        }
-                    }
-                }
-                "docx", "doc" -> {
-                    wordPages.forEachIndexed { idx, txt ->
-                        val cnt = countSubstringOccurrences(txt.lowercase(), q)
-                        if (cnt > 0) {
-                            totalHits += cnt
-                            matchedPageIndices.add(idx)
-                            perPageCounts[idx] = cnt
-                        }
-                    }
-                }
-                "xlsx", "xls", "csv" -> {
-                    val sheet = excelSheets.getOrNull(selectedSheetIndex)
-                    sheet?.rows?.drop(1)?.forEachIndexed { rIdx, row ->
-                        val cnt = row.sumOf { cell -> countSubstringOccurrences(cell.lowercase(), q) }
-                        if (cnt > 0) {
-                            totalHits += cnt
-                            matchedPageIndices.add(rIdx)
-                            perPageCounts[rIdx] = cnt
-                        }
-                    }
-                }
-                "pptx", "ppt" -> {
-                    pptSlides.forEachIndexed { idx, slide ->
-                        val combined = (slide.title + "\n" + slide.bullets.joinToString("\n")).lowercase()
-                        val cnt = countSubstringOccurrences(combined, q)
-                        if (cnt > 0) {
-                            totalHits += cnt
-                            matchedPageIndices.add(idx)
-                            perPageCounts[idx] = cnt
-                        }
-                    }
+            pdfPageTexts.forEachIndexed { idx, txt ->
+                val cnt = countSubstringOccurrences(txt.lowercase(), q)
+                if (cnt > 0) {
+                    totalHits += cnt
+                    matchedPageIndices.add(idx)
+                    perPageCounts[idx] = cnt
                 }
             }
             Triple(totalHits, matchedPageIndices, perPageCounts)
         }
     }
 
-    fun triggerMinimizeCurrentOfficeDoc() {
-        val currentIdx = if (ext in listOf("xlsx", "xls", "csv")) selectedSheetIndex else listState.firstVisibleItemIndex
-        val sub = when (ext) {
-            "pdf" -> "第 ${currentIdx + 1}/${pdfTotalPages.coerceAtLeast(1)} 页"
-            "docx", "doc" -> "第 ${currentIdx + 1}/${wordPages.size.coerceAtLeast(1)} 页"
-            "xlsx", "xls", "csv" -> excelSheets.getOrNull(selectedSheetIndex)?.sheetName ?: "工作表"
-            "pptx", "ppt" -> "第 ${currentIdx + 1}/${pptSlides.size.coerceAtLeast(1)} 页"
-            else -> ext.uppercase()
-        }
-        val snippet = when (ext) {
-            "pdf" -> pdfPageTexts.getOrNull(currentIdx)?.take(300) ?: "PDF 页面预览"
-            "docx", "doc" -> wordPages.getOrNull(currentIdx)?.take(350) ?: ""
-            "xlsx", "xls", "csv" -> {
-                val rows = excelSheets.getOrNull(selectedSheetIndex)?.rows?.take(8).orEmpty()
-                rows.joinToString("\n") { r -> r.take(5).joinToString(" | ") }
-            }
-            "pptx", "ppt" -> {
-                val s = pptSlides.getOrNull(currentIdx)
-                if (s != null) "${s.title}\n" + s.bullets.joinToString("\n") { "• $it" } else ""
-            }
-            else -> ""
-        }
-        val allPagesList: List<String> = when (ext) {
-            "pdf" -> if (pdfPageTexts.isNotEmpty()) pdfPageTexts else listOf(snippet)
-            "docx", "doc" -> if (wordPages.isNotEmpty()) wordPages else listOf(snippet)
-            "xlsx", "xls", "csv" -> excelSheets.map { sheet ->
-                "[${sheet.sheetName}]\n" + sheet.rows.take(12).joinToString("\n") { it.take(6).joinToString(" | ") }
-            }.ifEmpty { listOf(snippet) }
-            "pptx", "ppt" -> pptSlides.map { slide ->
-                "【${slide.title}】\n" + slide.bullets.joinToString("\n") { "• $it" }
-            }.ifEmpty { listOf(snippet) }
-            else -> listOf(snippet)
-        }
+    fun triggerMinimizeCurrentPdfDoc() {
+        val currentIdx = listState.firstVisibleItemIndex
+        val sub = "第 ${currentIdx + 1}/${pdfTotalPages.coerceAtLeast(1)} 页"
+        val snippet = pdfPageTexts.getOrNull(currentIdx)?.take(300) ?: "PDF 页面预览"
+        val allPagesList = if (pdfPageTexts.isNotEmpty()) pdfPageTexts else listOf(snippet)
         GmyTextEditorSessionManager.minimizeAnyDocumentOrMedia(
             fileItem = fileItem,
             subtitle = sub,
@@ -4078,15 +3967,7 @@ fun GanderDocumentViewerScreen(
     }
 
     val bgColor = if (nightEyeCareMode) Color(0xFF121418) else Color(0xFFEBEEF2)
-    val textColor = if (nightEyeCareMode) Color(0xFFE5E5EA) else Color(0xFF1E293B)
-    // 根据格式定制顶部主题框颜色：PDF 采用经典红框 (#C62828)，Word 采用经典蓝框 (#1565C0)，Excel 绿框，PPT 橙红框
-    val topBarThemeColor = when (ext) {
-        "pdf" -> if (nightEyeCareMode) Color(0xFF8E1C1C) else Color(0xFFC62828)
-        "docx", "doc" -> if (nightEyeCareMode) Color(0xFF154388) else Color(0xFF1565C0)
-        "xlsx", "xls", "csv" -> if (nightEyeCareMode) Color(0xFF165B36) else Color(0xFF217346)
-        "pptx", "ppt" -> if (nightEyeCareMode) Color(0xFF8F2E14) else Color(0xFFD24726)
-        else -> GmyColors.AmoledBlack
-    }
+    val topBarThemeColor = if (nightEyeCareMode) Color(0xFF8E1C1C) else Color(0xFFC62828)
 
     Scaffold(
         containerColor = bgColor,
@@ -4113,15 +3994,8 @@ fun GanderDocumentViewerScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            val pageIndicator = when (ext) {
-                                "pdf" -> " · 第 ${listState.firstVisibleItemIndex + 1}/${pdfTotalPages.coerceAtLeast(1)} 页"
-                                "docx", "doc" -> " · 第 ${listState.firstVisibleItemIndex + 1}/${wordPages.size.coerceAtLeast(1)} 页"
-                                "xlsx", "xls", "csv" -> " · ${excelSheets.size} 个工作表"
-                                "pptx", "ppt" -> " · ${pptSlides.size} 张幻灯片"
-                                else -> ""
-                            }
                             Text(
-                                text = "${formatReadableBytes(fileItem.sizeBytes)}$pageIndicator",
+                                text = "${formatReadableBytes(fileItem.sizeBytes)} · 第 ${listState.firstVisibleItemIndex + 1}/${pdfTotalPages.coerceAtLeast(1)} 页",
                                 color = Color.White.copy(alpha = 0.88f),
                                 fontSize = 11.sp,
                                 maxLines = 1,
@@ -4129,13 +4003,6 @@ fun GanderDocumentViewerScreen(
                             )
                         }
 
-                        if (ext == "csv") {
-                            TextButton(onClick = { csvTableMode = false }) {
-                                Text("源码编辑", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            }
-                        }
-
-                        // 顶栏精简去重：仅保留「搜索、白天/黑夜模式、三点更多（内含分享与高亮管理）」
                         IconButton(onClick = { showSearchBar = !showSearchBar }) {
                             Icon(
                                 Icons.Default.Search,
@@ -4156,7 +4023,7 @@ fun GanderDocumentViewerScreen(
                             )
                         }
 
-                        IconButton(onClick = { showWordMoreSheet = true }) {
+                        IconButton(onClick = { showPdfMoreSheet = true }) {
                             Icon(Icons.Default.MoreVert, contentDescription = "更多", tint = Color.White)
                         }
                     }
@@ -4228,13 +4095,12 @@ fun GanderDocumentViewerScreen(
                                     }
                                 }
                                 if (searchQuery.isNotBlank()) {
-                                    val unitLabel = if (ext in setOf("xlsx", "xls", "csv")) "行" else "页"
                                     val posHint = if (matchedPages.isNotEmpty()) {
                                         val safeIdx = currentSearchHitIdx.coerceIn(0, matchedPages.lastIndex)
-                                        " · 当前定位第 ${matchedPages[safeIdx] + 1} $unitLabel (${safeIdx + 1}/${matchedPages.size})"
+                                        " · 当前定位第 ${matchedPages[safeIdx] + 1} 页 (${safeIdx + 1}/${matchedPages.size})"
                                     } else ""
                                     Text(
-                                        text = "共找到 $totalMatches 处匹配（分布在 ${matchedPages.size} $unitLabel）$posHint",
+                                        text = "共找到 $totalMatches 处匹配（分布在 ${matchedPages.size} 页）$posHint",
                                         color = if (totalMatches > 0) topBarThemeColor else Color(0xFFEF4444),
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold,
@@ -4248,39 +4114,7 @@ fun GanderDocumentViewerScreen(
             }
         },
         bottomBar = {
-            if (excelSheets.size > 1) {
-                Surface(color = GmyColors.SurfaceElevated, tonalElevation = 8.dp) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        excelSheets.forEachIndexed { idx, sheet ->
-                            val selected = selectedSheetIndex == idx
-                            FilterChip(
-                                selected = selected,
-                                onClick = { selectedSheetIndex = idx },
-                                label = {
-                                    Text(
-                                        text = sheet.sheetName,
-                                        color = if (selected) Color.Black else Color.White,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 12.sp
-                                    )
-                                },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = GmyColors.AmberGold,
-                                    containerColor = GmyColors.SurfaceDark
-                                )
-                            )
-                        }
-                    }
-                }
-            }
-
-            AnimatedVisibility(visible = !isImmersiveFullscreen && ext in setOf("pdf", "docx", "doc", "xlsx", "xls", "csv", "pptx", "ppt"), enter = fadeIn(), exit = fadeOut()) {
+            AnimatedVisibility(visible = !isImmersiveFullscreen, enter = fadeIn(), exit = fadeOut()) {
                 val bottomBg = if (nightEyeCareMode) Color(0xFF1A1D24) else Color.White
                 val bottomFg = if (nightEyeCareMode) Color.White else Color(0xFF1F2329)
                 val accentTint = topBarThemeColor
@@ -4305,27 +4139,14 @@ fun GanderDocumentViewerScreen(
                                     }
                                 }
                             }
-                            if (ext == "pdf") {
-                                WordBottomToolBtn(
-                                    label = if (isPdfGridOverview) "单页阅读" else "页面总览",
-                                    icon = if (isPdfGridOverview) Icons.Default.ViewAgenda else Icons.Default.GridView,
-                                    highlight = isPdfGridOverview,
-                                    normalTint = bottomFg,
-                                    activeTint = accentTint
-                                ) {
-                                    isPdfGridOverview = !isPdfGridOverview
-                                }
-                            } else if (ext in setOf("docx", "doc")) {
-                                WordBottomToolBtn(
-                                    label = if (isWordDesktopMode) "电脑模式" else "适应手机",
-                                    icon = if (isWordDesktopMode) Icons.Default.Computer else Icons.Default.PhoneAndroid,
-                                    highlight = isWordDesktopMode,
-                                    normalTint = bottomFg,
-                                    activeTint = accentTint
-                                ) {
-                                    isWordDesktopMode = !isWordDesktopMode
-                                    viewerBanner = if (isWordDesktopMode) "已切换：电脑桌面宽版排版（可左右滑动）" else "已切换：适应手机排版"
-                                }
+                            WordBottomToolBtn(
+                                label = if (isPdfGridOverview) "单页阅读" else "页面总览",
+                                icon = if (isPdfGridOverview) Icons.Default.ViewAgenda else Icons.Default.GridView,
+                                highlight = isPdfGridOverview,
+                                normalTint = bottomFg,
+                                activeTint = accentTint
+                            ) {
+                                isPdfGridOverview = !isPdfGridOverview
                             }
                             WordBottomToolBtn(
                                 label = "小小模式",
@@ -4334,7 +4155,7 @@ fun GanderDocumentViewerScreen(
                                 normalTint = bottomFg,
                                 activeTint = accentTint
                             ) {
-                                triggerMinimizeCurrentOfficeDoc()
+                                triggerMinimizeCurrentPdfDoc()
                             }
                             WordBottomToolBtn(
                                 label = "分享",
@@ -4361,574 +4182,263 @@ fun GanderDocumentViewerScreen(
                     CircularProgressIndicator(color = GmyColors.AmberGold)
                 }
             } else {
-                when (ext) {
-                    "pdf" -> {
-                        val invertColorFilter = remember(nightEyeCareMode) {
-                            if (!nightEyeCareMode) null
-                            else ColorFilter.colorMatrix(
-                                androidx.compose.ui.graphics.ColorMatrix(
-                                    floatArrayOf(
-                                        -0.88f, 0f, 0f, 0f, 240f,
-                                        0f, -0.88f, 0f, 0f, 240f,
-                                        0f, 0f, -0.88f, 0f, 240f,
-                                        0f, 0f, 0f, 1f, 0f
+                val invertColorFilter = remember(nightEyeCareMode) {
+                    if (!nightEyeCareMode) null
+                    else ColorFilter.colorMatrix(
+                        androidx.compose.ui.graphics.ColorMatrix(
+                            floatArrayOf(
+                                -0.88f, 0f, 0f, 0f, 240f,
+                                0f, -0.88f, 0f, 0f, 240f,
+                                0f, 0f, -0.88f, 0f, 240f,
+                                0f, 0f, 0f, 1f, 0f
+                            )
+                        )
+                    )
+                }
+
+                if (pdfTotalPages <= 0) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("无法解析该 PDF 文件或页面数为 0", color = GmyColors.TextSecondary, fontSize = 14.sp)
+                    }
+                } else if (isPdfGridOverview) {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(3),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(pdfTotalPages) { idx ->
+                            var thumbBmp by remember(fileItem.path, idx) { mutableStateOf<Bitmap?>(null) }
+                            LaunchedEffect(fileItem.path, idx) {
+                                thumbBmp = withContext(Dispatchers.IO) {
+                                    renderSinglePdfPageOffline(fileObj, idx, scaleFactor = 0.45f)
+                                }
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(GmyColors.SurfaceDark)
+                                    .clickable {
+                                        isPdfGridOverview = false
+                                        scope.launch { listState.scrollToItem(idx) }
+                                    }
+                                    .padding(6.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                val bmp = thumbBmp
+                                if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = "Page ${idx + 1}",
+                                        colorFilter = invertColorFilter,
+                                        contentScale = ContentScale.FillWidth,
+                                        modifier = Modifier.fillMaxWidth()
                                     )
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(110.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CircularProgressIndicator(color = GmyColors.AmberGold, modifier = Modifier.size(20.dp))
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text("第 ${idx + 1} 页", color = GmyColors.AmberGold, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                } else {
+                    val clipboardMgr = remember { context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager }
+                    var mjPdfViewRef by remember(fileItem.path) { mutableStateOf<PDFView?>(null) }
+                    var mjCurrentPage by remember(fileItem.path) { mutableIntStateOf(savedPage.coerceAtLeast(0)) }
+                    var mjSelectionBounds by remember(fileItem.path) { mutableStateOf<RectF?>(null) }
+                    var mjSelectedText by remember(fileItem.path) { mutableStateOf("") }
+                    var mjLoadErrorMsg by remember(fileItem.path) { mutableStateOf<String?>(null) }
+                    var mjPasteDialogText by remember(fileItem.path) { mutableStateOf<String?>(null) }
+
+                    // 同步搜索跳转或页面总览点击跳转至 MJ PDF 引擎
+                    LaunchedEffect(listState.firstVisibleItemIndex) {
+                        val targetP = listState.firstVisibleItemIndex
+                        val pv = mjPdfViewRef
+                        if (pv != null && targetP != mjCurrentPage && targetP in 0 until pdfTotalPages) {
+                            pv.jumpTo(targetP, true)
+                        }
+                    }
+
+                    // 同步深色模式至 MJ PDF 引擎
+                    LaunchedEffect(nightEyeCareMode, mjPdfViewRef) {
+                        mjPdfViewRef?.let { pv ->
+                            pv.setNightMode(nightEyeCareMode)
+                            pv.setKeepImageColorsInNightMode(false)
+                            pv.invalidate()
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(if (nightEyeCareMode) Color(0xFF121418) else Color(0xFFEBEEF2))
+                    ) {
+                        AndroidView(
+                            factory = { ctx ->
+                                createGmyMjPdfView(
+                                    context = ctx,
+                                    file = fileObj,
+                                    initialPage = mjCurrentPage,
+                                    nightMode = nightEyeCareMode,
+                                    spacingDp = 10,
+                                    onPageChanged = { page, pageCount ->
+                                        mjCurrentPage = page
+                                        if (pageCount > 0) pdfTotalPages = pageCount
+                                    },
+                                    onLoaded = { nbPages ->
+                                        mjLoadErrorMsg = null
+                                        if (nbPages > 0) {
+                                            pdfTotalPages = nbPages
+                                            GmyDocumentFastCache.pdfPageCountCache[fileItem.path] = fileMod to nbPages
+                                        }
+                                    },
+                                    onSelectionChanged = { txt, bounds ->
+                                        mjSelectedText = txt
+                                        mjSelectionBounds = bounds
+                                    },
+                                    onSingleTap = { pv ->
+                                        if (pv.hasTextSelection()) {
+                                            pv.clearTextSelection()
+                                            mjSelectedText = ""
+                                            mjSelectionBounds = null
+                                        } else {
+                                            isImmersiveFullscreen = !isImmersiveFullscreen
+                                        }
+                                        true
+                                    },
+                                    onError = { err ->
+                                        mjLoadErrorMsg = err.message ?: err.javaClass.simpleName
+                                    }
+                                ).also { mjPdfViewRef = it }
+                            },
+                            onRelease = { pv ->
+                                pv.recycle()
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+
+                        if (mjLoadErrorMsg != null) {
+                            Surface(
+                                color = Color(0xEE1F242C),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .padding(24.dp)
+                            ) {
+                                Text(
+                                    text = "PDF 加载失败：$mjLoadErrorMsg",
+                                    color = GmyColors.AmberGold,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
                                 )
+                            }
+                        }
+
+                        // 统一 TXT/PDF 原生白色胶囊选词浮动菜单（剪切 / 复制 / 粘贴 / 全选 / 高亮 / 取消）
+                        if (mjSelectedText.isNotEmpty()) {
+                            val density = LocalDensity.current
+                            val topOffsetDp = mjSelectionBounds?.let { b ->
+                                with(density) { (b.top - 160f).toDp() }.coerceIn(12.dp, 460.dp)
+                            } ?: 24.dp
+                            GmyPdfSelectionFloatingMenu(
+                                pdfView = mjPdfViewRef,
+                                selectedText = mjSelectedText,
+                                file = fileObj,
+                                clipboardMgr = clipboardMgr,
+                                nightMode = nightEyeCareMode,
+                                isMini = false,
+                                onClearSelection = {
+                                    mjSelectedText = ""
+                                    mjSelectionBounds = null
+                                },
+                                onPasteText = { clip ->
+                                    mjPasteDialogText = clip
+                                },
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .padding(horizontal = 12.dp)
+                                    .offset(y = topOffsetDp)
                             )
                         }
 
-                        if (pdfTotalPages <= 0) {
-                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Text("无法解析该 PDF 文件或页面数为 0", color = GmyColors.TextSecondary, fontSize = 14.sp)
-                            }
-                        } else if (isPdfGridOverview) {
-                            LazyVerticalGrid(
-                                columns = GridCells.Fixed(3),
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(12.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                items(pdfTotalPages) { idx ->
-                                    var thumbBmp by remember(fileItem.path, idx) { mutableStateOf<Bitmap?>(null) }
-                                    LaunchedEffect(fileItem.path, idx) {
-                                        thumbBmp = withContext(Dispatchers.IO) {
-                                            renderSinglePdfPageOffline(fileObj, idx, scaleFactor = 0.45f)
-                                        }
-                                    }
-                                    Column(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(GmyColors.SurfaceDark)
-                                            .clickable {
-                                                isPdfGridOverview = false
-                                                scope.launch { listState.scrollToItem(idx) }
-                                            }
-                                            .padding(6.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally
-                                    ) {
-                                        val bmp = thumbBmp
-                                        if (bmp != null) {
-                                            Image(
-                                                bitmap = bmp.asImageBitmap(),
-                                                contentDescription = "Page ${idx + 1}",
-                                                colorFilter = invertColorFilter,
-                                                contentScale = ContentScale.FillWidth,
-                                                modifier = Modifier.fillMaxWidth()
-                                            )
-                                        } else {
-                                            Box(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(110.dp),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                CircularProgressIndicator(color = GmyColors.AmberGold, modifier = Modifier.size(20.dp))
-                                            }
-                                        }
-                                        Spacer(modifier = Modifier.height(4.dp))
-                                        Text("第 ${idx + 1} 页", color = GmyColors.AmberGold, fontSize = 11.sp)
-                                    }
-                                }
-                            }
-                        } else {
-                            val clipboardMgr = remember { context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager }
-                            var mjPdfViewRef by remember(fileItem.path) { mutableStateOf<PDFView?>(null) }
-                            var mjCurrentPage by remember(fileItem.path) { mutableIntStateOf(savedPage.coerceAtLeast(0)) }
-                            var mjSelectionBounds by remember(fileItem.path) { mutableStateOf<RectF?>(null) }
-                            var mjSelectedText by remember(fileItem.path) { mutableStateOf("") }
-                            var mjLoadErrorMsg by remember(fileItem.path) { mutableStateOf<String?>(null) }
-                            var mjPasteDialogText by remember(fileItem.path) { mutableStateOf<String?>(null) }
-
-                            // 同步搜索跳转或页面总览点击跳转至 MJ PDF 引擎
-                            LaunchedEffect(listState.firstVisibleItemIndex) {
-                                val targetP = listState.firstVisibleItemIndex
-                                val pv = mjPdfViewRef
-                                if (pv != null && targetP != mjCurrentPage && targetP in 0 until pdfTotalPages) {
-                                    pv.jumpTo(targetP, true)
-                                }
-                            }
-
-                            // 同步深色模式至 MJ PDF 引擎
-                            LaunchedEffect(nightEyeCareMode, mjPdfViewRef) {
-                                mjPdfViewRef?.let { pv ->
-                                    pv.setNightMode(nightEyeCareMode)
-                                    pv.setKeepImageColorsInNightMode(false)
-                                    pv.invalidate()
-                                }
-                            }
-
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(if (nightEyeCareMode) Color(0xFF121418) else Color(0xFFEBEEF2))
-                            ) {
-                                AndroidView(
-                                    factory = { ctx ->
-                                        createGmyMjPdfView(
-                                            context = ctx,
-                                            file = fileObj,
-                                            initialPage = mjCurrentPage,
-                                            nightMode = nightEyeCareMode,
-                                            spacingDp = 10,
-                                            onPageChanged = { page, pageCount ->
-                                                mjCurrentPage = page
-                                                if (pageCount > 0) pdfTotalPages = pageCount
-                                            },
-                                            onLoaded = { nbPages ->
-                                                mjLoadErrorMsg = null
-                                                if (nbPages > 0) {
-                                                    pdfTotalPages = nbPages
-                                                    GmyDocumentFastCache.pdfPageCountCache[fileItem.path] = fileMod to nbPages
-                                                }
-                                            },
-                                            onSelectionChanged = { txt, bounds ->
-                                                mjSelectedText = txt
-                                                mjSelectionBounds = bounds
-                                            },
-                                            onSingleTap = { pv ->
-                                                if (pv.hasTextSelection()) {
-                                                    pv.clearTextSelection()
-                                                    mjSelectedText = ""
-                                                    mjSelectionBounds = null
-                                                } else {
-                                                    isImmersiveFullscreen = !isImmersiveFullscreen
-                                                }
-                                                true
-                                            },
-                                            onError = { err ->
-                                                mjLoadErrorMsg = err.message ?: err.javaClass.simpleName
-                                            }
-                                        ).also { mjPdfViewRef = it }
-                                    },
-                                    onRelease = { pv ->
-                                        pv.recycle()
-                                    },
-                                    modifier = Modifier.fillMaxSize()
-                                )
-
-                                if (mjLoadErrorMsg != null) {
-                                    Surface(
-                                        color = Color(0xEE1F242C),
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier
-                                            .align(Alignment.Center)
-                                            .padding(24.dp)
-                                    ) {
+                        mjPasteDialogText?.let { clipContent ->
+                            AlertDialog(
+                                onDismissRequest = { mjPasteDialogText = null },
+                                containerColor = GmyColors.SurfaceDark,
+                                title = { Text("剪贴板内容", color = GmyColors.TextPrimary, fontWeight = FontWeight.Bold) },
+                                text = {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Text(
-                                            text = "PDF 加载失败：$mjLoadErrorMsg",
-                                            color = GmyColors.AmberGold,
-                                            fontSize = 13.sp,
-                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                                            text = "PDF 原文为只读排版格式，可直接检索剪贴板词条：",
+                                            color = GmyColors.TextSecondary,
+                                            fontSize = 12.sp
                                         )
+                                        Surface(
+                                            color = GmyColors.SurfaceElevated,
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(
+                                                text = clipContent.take(300),
+                                                color = GmyColors.TextPrimary,
+                                                fontSize = 13.sp,
+                                                modifier = Modifier.padding(10.dp)
+                                            )
+                                        }
                                     }
-                                }
-
-                                // 统一 TXT/PDF 原生白色胶囊选词浮动菜单（剪切 / 复制 / 粘贴 / 全选 / 高亮 / 取消）
-                                if (mjSelectedText.isNotEmpty()) {
-                                    val density = LocalDensity.current
-                                    val topOffsetDp = mjSelectionBounds?.let { b ->
-                                        with(density) { (b.top - 160f).toDp() }.coerceIn(12.dp, 460.dp)
-                                    } ?: 24.dp
-                                    GmyPdfSelectionFloatingMenu(
-                                        pdfView = mjPdfViewRef,
-                                        selectedText = mjSelectedText,
-                                        file = fileObj,
-                                        clipboardMgr = clipboardMgr,
-                                        nightMode = nightEyeCareMode,
-                                        isMini = false,
-                                        onClearSelection = {
+                                },
+                                confirmButton = {
+                                    TextButton(
+                                        onClick = {
+                                            searchQuery = clipContent.trim().take(60)
+                                            showSearchBar = true
+                                            mjPasteDialogText = null
+                                            mjPdfViewRef?.clearTextSelection()
                                             mjSelectedText = ""
                                             mjSelectionBounds = null
-                                        },
-                                        onPasteText = { clip ->
-                                            mjPasteDialogText = clip
-                                        },
-                                        modifier = Modifier
-                                            .align(Alignment.TopCenter)
-                                            .padding(horizontal = 12.dp)
-                                            .offset(y = topOffsetDp)
-                                    )
-                                }
-
-                                mjPasteDialogText?.let { clipContent ->
-                                    AlertDialog(
-                                        onDismissRequest = { mjPasteDialogText = null },
-                                        containerColor = GmyColors.SurfaceDark,
-                                        title = { Text("剪贴板内容", color = GmyColors.TextPrimary, fontWeight = FontWeight.Bold) },
-                                        text = {
-                                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                Text(
-                                                    text = "PDF 原文为只读排版格式，可直接检索剪贴板词条：",
-                                                    color = GmyColors.TextSecondary,
-                                                    fontSize = 12.sp
-                                                )
-                                                Surface(
-                                                    color = GmyColors.SurfaceElevated,
-                                                    shape = RoundedCornerShape(10.dp),
-                                                    modifier = Modifier.fillMaxWidth()
-                                                ) {
-                                                    Text(
-                                                        text = clipContent.take(300),
-                                                        color = GmyColors.TextPrimary,
-                                                        fontSize = 13.sp,
-                                                        modifier = Modifier.padding(10.dp)
-                                                    )
-                                                }
-                                            }
-                                        },
-                                        confirmButton = {
-                                            TextButton(
-                                                onClick = {
-                                                    searchQuery = clipContent.trim().take(60)
-                                                    showSearchBar = true
-                                                    mjPasteDialogText = null
-                                                    mjPdfViewRef?.clearTextSelection()
-                                                    mjSelectedText = ""
-                                                    mjSelectionBounds = null
-                                                }
-                                            ) {
-                                                Text("在 PDF 中搜索", color = GmyColors.AmberGold, fontWeight = FontWeight.Bold)
-                                            }
-                                        },
-                                        dismissButton = {
-                                            TextButton(onClick = { mjPasteDialogText = null }) {
-                                                Text("关闭", color = GmyColors.TextSecondary)
-                                            }
                                         }
-                                    )
-                                }
-
-                                // 左下角页码角标（沉浸模式下自动隐藏）
-                                if (!isImmersiveFullscreen) {
-                                    val pageHitCount = searchMatchSummary.third[mjCurrentPage] ?: 0
-                                    Surface(
-                                        color = Color.Black.copy(alpha = 0.54f),
-                                        shape = RoundedCornerShape(6.dp),
-                                        modifier = Modifier
-                                            .align(Alignment.BottomStart)
-                                            .padding(10.dp)
                                     ) {
-                                        Text(
-                                            text = if (searchQuery.isNotBlank() && pageHitCount > 0) {
-                                                "第 ${mjCurrentPage + 1} / ${pdfTotalPages.coerceAtLeast(1)} 页 · 匹配 $pageHitCount 处"
-                                            } else {
-                                                "第 ${mjCurrentPage + 1} / ${pdfTotalPages.coerceAtLeast(1)} 页"
-                                            },
-                                            color = Color.White,
-                                            fontSize = 11.sp,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                        )
+                                        Text("在 PDF 中搜索", color = GmyColors.AmberGold, fontWeight = FontWeight.Bold)
+                                    }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = { mjPasteDialogText = null }) {
+                                        Text("关闭", color = GmyColors.TextSecondary)
                                     }
                                 }
-                            }
+                            )
                         }
-                    }
 
-                    "docx", "doc" -> {
-                        val wordPaperBg = if (nightEyeCareMode) GmyColors.SurfaceDark else Color.White
-                        val wordInkColor = if (nightEyeCareMode) Color(0xFFE5E5EA) else Color(0xFF1F2329)
-                        val wordHScroll = rememberScrollState()
-                        val listModifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(Unit) {
-                                detectTapGestures(onTap = { isImmersiveFullscreen = !isImmersiveFullscreen })
-                            }
-                            .let { m -> if (isWordDesktopMode) m.horizontalScroll(wordHScroll) else m }
-                            .padding(14.dp)
-
-                        LazyColumn(
-                            state = listState,
-                            modifier = listModifier,
-                            verticalArrangement = Arrangement.spacedBy(16.dp)
-                        ) {
-                            itemsIndexed(wordPages) { idx, pageText ->
-                                Surface(
-                                    modifier = if (isWordDesktopMode) Modifier.width(680.dp) else Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = wordPaperBg,
-                                    tonalElevation = 0.dp,
-                                    shadowElevation = 2.dp
-                                ) {
-                                    SelectionContainer {
-                                        Column(modifier = Modifier.padding(horizontal = 24.dp, vertical = 22.dp)) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    text = "第 ${idx + 1} / ${wordPages.size} 页",
-                                                    color = GmyColors.TextSecondary,
-                                                    fontSize = 11.sp
-                                                )
-                                                if ((idx + 1) in wordBookmarks) {
-                                                    Icon(Icons.Default.Bookmark, contentDescription = "书签", tint = GmyColors.AmberGold, modifier = Modifier.size(16.dp))
-                                                }
-                                            }
-                                            Spacer(modifier = Modifier.height(12.dp))
-                                            HighlightedTextBlock(
-                                                text = pageText,
-                                                query = searchQuery,
-                                                textColor = wordInkColor
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    "xlsx", "xls", "csv" -> {
-                        val activeSheet = excelSheets.getOrNull(selectedSheetIndex)
-                        if (activeSheet != null && activeSheet.rows.isNotEmpty()) {
-                            val allRows = activeSheet.rows
-                            val maxCols = remember(activeSheet) { allRows.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 1 }
-                            // 根据每一列的实际字符长度自适应计算列宽（消除科学计数法与长文本截断）
-                            val colWidthsDp = remember(activeSheet, maxCols) {
-                                IntArray(maxCols) { cIdx ->
-                                    var maxLen = 4
-                                    val sampleLimit = minOf(allRows.size, 80)
-                                    for (r in 0 until sampleLimit) {
-                                        val cell = allRows[r].getOrNull(cIdx).orEmpty()
-                                        val visualLen = cell.fold(0) { acc, ch -> acc + if (ch.code > 127) 2 else 1 }
-                                        if (visualLen > maxLen) maxLen = visualLen
-                                    }
-                                    (maxLen * 8 + 26).coerceIn(78, 260)
-                                }
-                            }
-                            val hScroll = rememberScrollState()
-                            var excelZoom by remember { mutableFloatStateOf(1f) }
-                            var selectedCellCoord by remember { mutableStateOf("A1") }
-                            var selectedCellValue by remember(activeSheet) {
-                                mutableStateOf(allRows.firstOrNull()?.firstOrNull().orEmpty())
-                            }
-
-                            val gridBorderColor = if (nightEyeCareMode) Color(0xFF2D333B) else Color(0xFFD0D7DE)
-                            val colHeaderBg = if (nightEyeCareMode) Color(0xFF1E242C) else Color(0xFFE6F4EA)
-                            val colHeaderFg = if (nightEyeCareMode) Color(0xFF86EFAC) else Color(0xFF166534)
-                            val rowHeaderBg = if (nightEyeCareMode) Color(0xFF1A1E24) else Color(0xFFF1F5F9)
-                            val evenRowBg = if (nightEyeCareMode) Color(0xFF14171D) else Color.White
-                            val oddRowBg = if (nightEyeCareMode) Color(0xFF191D24) else Color(0xFFF8FAFC)
-                            val firstRowBg = if (nightEyeCareMode) Color(0xFF1F2937) else Color(0xFFECFDF5)
-                            val cellFg = if (nightEyeCareMode) Color(0xFFE5E7EB) else Color(0xFF0F172A)
-
-                            Column(
+                        // 左下角页码角标（沉浸模式下自动隐藏）
+                        if (!isImmersiveFullscreen) {
+                            val pageHitCount = searchMatchSummary.third[mjCurrentPage] ?: 0
+                            Surface(
+                                color = Color.Black.copy(alpha = 0.54f),
+                                shape = RoundedCornerShape(6.dp),
                                 modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(evenRowBg)
-                                    .pointerInput(Unit) {
-                                        awaitEachGesture {
-                                            do {
-                                                val ev = awaitPointerEvent()
-                                                if (ev.changes.count { it.pressed } >= 2) {
-                                                    val z = ev.calculateZoom()
-                                                    if (z != 1f && z in 0.5f..2.0f) {
-                                                        excelZoom = (excelZoom * z).coerceIn(0.65f, 2.2f)
-                                                    }
-                                                    ev.changes.forEach { it.consume() }
-                                                }
-                                            } while (ev.changes.any { it.pressed })
-                                        }
-                                    }
+                                    .align(Alignment.BottomStart)
+                                    .padding(10.dp)
                             ) {
-                                // 顶部 Excel 单元格坐标与完整内容栏 (fx 栏，紧贴顶栏无任何白条断层)
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .background(if (nightEyeCareMode) Color(0xFF1E222A) else Color(0xFFF1F5F9))
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Surface(
-                                        color = Color(0xFF217346),
-                                        shape = RoundedCornerShape(4.dp)
-                                    ) {
-                                        Text(
-                                            text = selectedCellCoord,
-                                            color = Color.White,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            fontFamily = FontFamily.Monospace,
-                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                    Text(
-                                        text = "fx",
-                                        color = Color(0xFF217346),
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontStyle = FontStyle.Italic
-                                    )
-                                    SelectionContainer(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = selectedCellValue.ifEmpty { "（空单元格）" },
-                                            color = cellFg,
-                                            fontSize = 12.sp,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                                HorizontalDivider(color = gridBorderColor, thickness = 1.dp)
-
-                                // 固定字母列标行 (# | A | B | C | D ...)
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .background(colHeaderBg)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .width((46 * excelZoom).dp)
-                                            .height((30 * excelZoom).dp)
-                                            .border(0.5.dp, gridBorderColor),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text("#", color = colHeaderFg, fontSize = (11 * excelZoom).sp, fontWeight = FontWeight.Bold)
-                                    }
-                                    Row(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .horizontalScroll(hScroll)
-                                    ) {
-                                        for (cIdx in 0 until maxCols) {
-                                            val colLetter = excelColumnIndexToLetters(cIdx)
-                                            Box(
-                                                modifier = Modifier
-                                                    .width((colWidthsDp[cIdx] * excelZoom).dp)
-                                                    .height((30 * excelZoom).dp)
-                                                    .border(0.5.dp, gridBorderColor),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text(
-                                                    text = colLetter,
-                                                    color = colHeaderFg,
-                                                    fontSize = (11 * excelZoom).sp,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // 虚拟化数据行网格
-                                LazyColumn(
-                                    state = listState,
-                                    modifier = Modifier.fillMaxSize()
-                                ) {
-                                    itemsIndexed(allRows) { rIdx, rowCells ->
-                                        val isHeaderRow = rIdx == 0
-                                        val rowBg = when {
-                                            isHeaderRow -> firstRowBg
-                                            rIdx % 2 == 0 -> evenRowBg
-                                            else -> oddRowBg
-                                        }
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .background(rowBg),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            // 左侧固定行号列 (1, 2, 3...)
-                                            Box(
-                                                modifier = Modifier
-                                                    .width((46 * excelZoom).dp)
-                                                    .heightIn(min = (34 * excelZoom).dp)
-                                                    .background(rowHeaderBg)
-                                                    .border(0.5.dp, gridBorderColor)
-                                                    .padding(vertical = 6.dp),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text(
-                                                    text = (rIdx + 1).toString(),
-                                                    color = GmyColors.TextSecondary,
-                                                    fontSize = (11 * excelZoom).sp,
-                                                    fontFamily = FontFamily.Monospace
-                                                )
-                                            }
-                                            // 右侧水平同步滚动的单元格行
-                                            Row(
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .horizontalScroll(hScroll)
-                                            ) {
-                                                for (cIdx in 0 until maxCols) {
-                                                    val cellText = rowCells.getOrNull(cIdx).orEmpty()
-                                                    val coord = "${excelColumnIndexToLetters(cIdx)}${rIdx + 1}"
-                                                    val isSel = selectedCellCoord == coord
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .width((colWidthsDp[cIdx] * excelZoom).dp)
-                                                            .heightIn(min = (34 * excelZoom).dp)
-                                                            .background(
-                                                                if (isSel) Color(0xFF217346).copy(alpha = 0.16f)
-                                                                else Color.Transparent
-                                                            )
-                                                            .border(
-                                                                width = if (isSel) 1.5.dp else 0.5.dp,
-                                                                color = if (isSel) Color(0xFF217346) else gridBorderColor
-                                                            )
-                                                            .clickable {
-                                                                selectedCellCoord = coord
-                                                                selectedCellValue = cellText
-                                                            }
-                                                            .padding(horizontal = 6.dp, vertical = 6.dp),
-                                                        contentAlignment = Alignment.CenterStart
-                                                    ) {
-                                                        HighlightedTextBlock(
-                                                            text = cellText,
-                                                            query = searchQuery,
-                                                            textColor = if (isHeaderRow) colHeaderFg else cellFg,
-                                                            fontSizeSp = (13f * excelZoom).coerceIn(9f, 24f),
-                                                            bold = isHeaderRow
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Text("该表格工作簿为空或无有效数据行", color = GmyColors.TextSecondary, fontSize = 14.sp)
-                            }
-                        }
-                    }
-
-                    "pptx", "ppt" -> {
-                        LazyColumn(
-                            state = listState,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(16.dp)
-                        ) {
-                            itemsIndexed(pptSlides) { _, slide ->
-                                Surface(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = if (nightEyeCareMode) GmyColors.SurfaceDark else Color.White
-                                ) {
-                                    Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text(
-                                            text = "幻灯片 #${slide.slideNumber} · ${slide.title}",
-                                            color = GmyColors.AmberGold,
-                                            fontSize = 16.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        slide.bullets.forEach { line ->
-                                            HighlightedTextBlock(
-                                                text = "• $line",
-                                                query = searchQuery,
-                                                textColor = textColor
-                                            )
-                                        }
-                                    }
-                                }
+                                Text(
+                                    text = if (searchQuery.isNotBlank() && pageHitCount > 0) {
+                                        "第 ${mjCurrentPage + 1} / ${pdfTotalPages.coerceAtLeast(1)} 页 · 匹配 $pageHitCount 处"
+                                    } else {
+                                        "第 ${mjCurrentPage + 1} / ${pdfTotalPages.coerceAtLeast(1)} 页"
+                                    },
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
                             }
                         }
                     }
@@ -4949,15 +4459,14 @@ fun GanderDocumentViewerScreen(
         }
     }
 
-    if (showWordMoreSheet && ext in setOf("pdf", "docx", "doc")) {
-        val totalWordPages = (if (ext == "pdf") pdfTotalPages else wordPages.size).coerceAtLeast(1)
-        val wordCharCount = remember(wordPages) { wordPages.sumOf { it.length } }
+    if (showPdfMoreSheet) {
+        val totalPagesSafe = pdfTotalPages.coerceAtLeast(1)
         var sliderPage by remember(listState.firstVisibleItemIndex) { mutableFloatStateOf((listState.firstVisibleItemIndex + 1).toFloat()) }
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.5f))
-                .clickable { showWordMoreSheet = false },
+                .clickable { showPdfMoreSheet = false },
             contentAlignment = Alignment.BottomCenter
         ) {
             Surface(
@@ -4974,26 +4483,26 @@ fun GanderDocumentViewerScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Icon(Icons.Default.Description, contentDescription = null, tint = Color(0xFF3B82F6), modifier = Modifier.size(34.dp))
+                        Icon(Icons.Default.Description, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(34.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(fileItem.name, color = GmyColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("页数：$totalWordPages   字数：$wordCharCount", color = GmyColors.TextSecondary, fontSize = 12.sp)
+                            Text("PDF 总页数：$totalPagesSafe", color = GmyColors.TextSecondary, fontSize = 12.sp)
                         }
-                        IconButton(onClick = { showWordMoreSheet = false }) {
+                        IconButton(onClick = { showPdfMoreSheet = false }) {
                             Icon(Icons.Default.Close, contentDescription = "关闭", tint = GmyColors.TextSecondary)
                         }
                     }
 
                     Surface(color = GmyColors.SurfaceDark, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
-                            Text("阅读进度 (${sliderPage.toInt()}/$totalWordPages)", color = GmyColors.TextSecondary, fontSize = 12.sp)
+                            Text("阅读进度 (${sliderPage.toInt()}/$totalPagesSafe)", color = GmyColors.TextSecondary, fontSize = 12.sp)
                             Slider(
                                 value = sliderPage,
                                 onValueChange = { sliderPage = it },
                                 onValueChangeFinished = {
-                                    scope.launch { listState.scrollToItem((sliderPage.toInt() - 1).coerceIn(0, totalWordPages - 1)) }
+                                    scope.launch { listState.scrollToItem((sliderPage.toInt() - 1).coerceIn(0, totalPagesSafe - 1)) }
                                 },
-                                valueRange = 1f..totalWordPages.toFloat().coerceAtLeast(1f)
+                                valueRange = 1f..totalPagesSafe.toFloat().coerceAtLeast(1f)
                             )
                         }
                     }
@@ -5002,21 +4511,21 @@ fun GanderDocumentViewerScreen(
                         Column(modifier = Modifier.padding(vertical = 4.dp)) {
                             WordSheetMenuRow("添加书签", Icons.Default.BookmarkAdd) {
                                 val cur = listState.firstVisibleItemIndex + 1
-                                wordBookmarks = wordBookmarks + cur
-                                showWordMoreSheet = false
+                                pdfBookmarks = pdfBookmarks + cur
+                                showPdfMoreSheet = false
                                 viewerBanner = "已添加第 $cur 页书签"
                             }
                             WordSheetMenuRow("跳至指定页 / 缩略图目录", Icons.Default.Toc) {
-                                showWordMoreSheet = false
+                                showPdfMoreSheet = false
                                 showJumpPageDialog = true
                             }
                             WordSheetMenuRow("用其他应用打开", Icons.Default.OpenInNew) {
-                                showWordMoreSheet = false
+                                showPdfMoreSheet = false
                                 val u = runCatching {
                                     androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", fileObj)
                                 }.getOrElse { android.net.Uri.fromFile(fileObj) }
                                 val openIntent = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(u, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+                                    setDataAndType(u, "application/pdf")
                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
                                 runCatching { context.startActivity(Intent.createChooser(openIntent, "用其他应用打开")) }
@@ -9626,7 +9135,7 @@ private fun computeHighlightedAnnotatedString(
 }
 
 // ============================================================================
-// PDF / Word / Excel / PPT 离线解析辅助函数（保持 100% 兼容）
+// PDF 离线解析辅助函数（Office/ODF 解析已全部迁移至 OpenDocumentOfficeEngine）
 // ============================================================================
 private fun countSubstringOccurrences(text: String, sub: String): Int {
     if (sub.isEmpty() || text.isEmpty()) return 0
@@ -9639,106 +9148,6 @@ private fun countSubstringOccurrences(text: String, sub: String): Int {
         idx = found + sub.length
     }
     return count
-}
-
-private fun excelColumnIndexToLetters(colIndex: Int): String {
-    var n = colIndex
-    val sb = StringBuilder()
-    while (n >= 0) {
-        sb.insert(0, ('A'.code + (n % 26)).toChar())
-        n = (n / 26) - 1
-    }
-    return sb.toString()
-}
-
-private fun parseExcelCellColumnIndex(cellRef: String?): Int {
-    if (cellRef.isNullOrBlank()) return -1
-    var col = 0
-    var hasLetters = false
-    for (ch in cellRef) {
-        if (ch in 'A'..'Z') {
-            col = col * 26 + (ch.code - 'A'.code + 1)
-            hasLetters = true
-        } else if (ch in 'a'..'z') {
-            col = col * 26 + (ch.code - 'a'.code + 1)
-            hasLetters = true
-        } else {
-            break
-        }
-    }
-    return if (hasLetters) col - 1 else -1
-}
-
-private fun formatExcelNumericValue(rawVal: String): String {
-    val trimmed = rawVal.trim()
-    if (trimmed.isEmpty()) return ""
-    // 若包含科学计数法 (如 1.1111111E7) 或长浮点尾数 (如 88.50000000001)，通过 BigDecimal 还原为人类可读纯数字
-    if (trimmed.contains('E', ignoreCase = true) || trimmed.contains('.')) {
-        return runCatching {
-            val bd = BigDecimal(trimmed)
-            val stripped = bd.stripTrailingZeros()
-            if (stripped.scale() <= 0) {
-                stripped.toPlainString()
-            } else if (stripped.scale() > 6) {
-                bd.setScale(4, java.math.RoundingMode.HALF_UP).stripTrailingZeros().toPlainString()
-            } else {
-                stripped.toPlainString()
-            }
-        }.getOrDefault(trimmed)
-    }
-    return trimmed
-}
-
-@Composable
-private fun HighlightedTextBlock(
-    text: String,
-    query: String,
-    textColor: Color,
-    monospace: Boolean = false,
-    fontSizeSp: Float = 14f,
-    bold: Boolean = false,
-    modifier: Modifier = Modifier
-) {
-    if (query.isBlank() || !text.contains(query, ignoreCase = true)) {
-        Text(
-            text = text,
-            color = textColor,
-            fontSize = fontSizeSp.sp,
-            fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
-            fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
-            lineHeight = (fontSizeSp * 1.45f).sp,
-            modifier = modifier
-        )
-    } else {
-        val annotated = buildAnnotatedString {
-            var start = 0
-            val lowerText = text.lowercase()
-            val lowerQuery = query.lowercase()
-            while (start < text.length) {
-                val idx = lowerText.indexOf(lowerQuery, start)
-                if (idx < 0) {
-                    append(text.substring(start))
-                    break
-                }
-                if (idx > start) {
-                    append(text.substring(start, idx))
-                }
-                withStyle(SpanStyle(background = GmyColors.AmberGold, color = Color.Black, fontWeight = FontWeight.Bold)) {
-                    append(text.substring(idx, idx + query.length))
-                }
-                start = idx + query.length
-            }
-        }
-        Text(
-            text = annotated,
-            color = textColor,
-            fontSize = fontSizeSp.sp,
-            fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
-            fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
-            lineHeight = (fontSizeSp * 1.45f).sp,
-            modifier = modifier
-        )
-    }
 }
 
 private fun queryPdfPageCountOffline(file: File): Int {
@@ -10370,288 +9779,6 @@ private fun applySmartDocumentDarkMode(src: Bitmap): Bitmap {
     return src
 }
 
-private fun parseWordPagesOffline(file: File): List<String> {
-    return runCatching {
-        val pages = mutableListOf<String>()
-        val currentBuilder = StringBuilder()
-
-        val xmlContent = if (file.extension.equals("docx", ignoreCase = true)) {
-            ZipFile(file).use { zip ->
-                val entry = zip.getEntry("word/document.xml") ?: return@use ""
-                zip.getInputStream(entry).bufferedReader(Charsets.UTF_8).readText()
-            }
-        } else {
-            TextEncodingDetector.readTextAutoCharset(file).content
-        }
-
-        if (xmlContent.isBlank()) return listOf("文档内容为空")
-        val factory = XmlPullParserFactory.newInstance()
-        val parser = factory.newPullParser()
-        parser.setInput(StringReader(xmlContent))
-
-        var event = parser.eventType
-        while (event != XmlPullParser.END_DOCUMENT) {
-            when (event) {
-                XmlPullParser.START_TAG -> {
-                    if (parser.name.endsWith("br")) {
-                        val brType = parser.getAttributeValue(null, "w:type") ?: parser.getAttributeValue(null, "type")
-                        if (brType == "page" && currentBuilder.isNotEmpty()) {
-                            pages.add(currentBuilder.toString().trim())
-                            currentBuilder.clear()
-                        }
-                    }
-                }
-                XmlPullParser.TEXT -> {
-                    currentBuilder.append(parser.text)
-                }
-                XmlPullParser.END_TAG -> {
-                    if (parser.name.endsWith("p") || parser.name.endsWith("tr")) {
-                        currentBuilder.append("\n")
-                        if (currentBuilder.length > 2200) {
-                            pages.add(currentBuilder.toString().trim())
-                            currentBuilder.clear()
-                        }
-                    }
-                }
-            }
-            event = parser.next()
-        }
-        if (currentBuilder.isNotBlank()) {
-            pages.add(currentBuilder.toString().trim())
-        }
-        pages.ifEmpty { listOf(xmlContent.take(4000)) }
-    }.getOrElse {
-        listOf(TextEncodingDetector.readTextAutoCharset(file).content)
-    }
-}
-
-private fun parseRfc4180CsvLine(line: String, delimiter: Char): List<String> {
-    val result = mutableListOf<String>()
-    val sb = StringBuilder()
-    var inQuotes = false
-    var i = 0
-    while (i < line.length) {
-        val ch = line[i]
-        when {
-            ch == '"' -> {
-                if (inQuotes && i + 1 < line.length && line[i + 1] == '"') {
-                    sb.append('"')
-                    i++
-                } else {
-                    inQuotes = !inQuotes
-                }
-            }
-            ch == delimiter && !inQuotes -> {
-                result.add(sb.toString().trim())
-                sb.clear()
-            }
-            else -> sb.append(ch)
-        }
-        i++
-    }
-    result.add(sb.toString().trim())
-    return result
-}
-
-private fun parseExcelOrCsvOffline(file: File): List<ParsedExcelSheet> {
-    if (file.extension.equals("csv", ignoreCase = true) || file.extension.equals("tsv", ignoreCase = true)) {
-        val decoded = TextEncodingDetector.readTextAutoCharset(file)
-        val nonBlankLines = decoded.content.lines().filter { it.isNotBlank() }.take(2000)
-        val firstLine = nonBlankLines.firstOrNull().orEmpty()
-        val delimiter = when {
-            file.extension.equals("tsv", ignoreCase = true) || firstLine.count { it == '	' } > firstLine.count { it == ',' } -> '	'
-            firstLine.count { it == ';' } > firstLine.count { it == ',' } -> ';'
-            else -> ','
-        }
-        val rows = nonBlankLines.map { line -> parseRfc4180CsvLine(line, delimiter) }
-        return listOf(ParsedExcelSheet(file.nameWithoutExtension, rows))
-    }
-
-    return runCatching {
-        ZipFile(file).use { zip ->
-            // 1. 读取 xl/workbook.xml 中的真实工作表名称（如“成绩单”、“Sheet1”）
-            val workbookSheetNames = mutableListOf<String>()
-            zip.getEntry("xl/workbook.xml")?.let { wbEntry ->
-                val wbParser = XmlPullParserFactory.newInstance().newPullParser()
-                wbParser.setInput(zip.getInputStream(wbEntry), "UTF-8")
-                var ev = wbParser.eventType
-                while (ev != XmlPullParser.END_DOCUMENT) {
-                    if (ev == XmlPullParser.START_TAG && (wbParser.name == "sheet" || wbParser.name.endsWith(":sheet"))) {
-                        val sName = wbParser.getAttributeValue(null, "name")
-                        if (!sName.isNullOrBlank()) workbookSheetNames.add(sName)
-                    }
-                    ev = wbParser.next()
-                }
-            }
-
-            // 2. 读取 xl/sharedStrings.xml，严格忽略 <rPh> 拼音注音节点，只提取真实 <t> 文本
-            val sharedStrings = mutableListOf<String>()
-            zip.getEntry("xl/sharedStrings.xml")?.let { sstEntry ->
-                val parser = XmlPullParserFactory.newInstance().newPullParser()
-                parser.setInput(zip.getInputStream(sstEntry), "UTF-8")
-                var ev = parser.eventType
-                val sb = StringBuilder()
-                var inRPh = false
-                var inT = false
-                while (ev != XmlPullParser.END_DOCUMENT) {
-                    when (ev) {
-                        XmlPullParser.START_TAG -> {
-                            val tag = parser.name.substringAfterLast(':')
-                            if (tag == "rPh") inRPh = true
-                            else if (tag == "t" && !inRPh) inT = true
-                        }
-                        XmlPullParser.TEXT -> {
-                            if (inT && !inRPh) sb.append(parser.text)
-                        }
-                        XmlPullParser.END_TAG -> {
-                            val tag = parser.name.substringAfterLast(':')
-                            if (tag == "t") inT = false
-                            else if (tag == "rPh") inRPh = false
-                            else if (tag == "si") {
-                                sharedStrings.add(sb.toString())
-                                sb.clear()
-                                inRPh = false
-                                inT = false
-                            }
-                        }
-                    }
-                    ev = parser.next()
-                }
-            }
-
-            // 3. 按 sheet 编号自然顺序排列并解析每个工作表
-            val sheets = mutableListOf<ParsedExcelSheet>()
-            val entries = zip.entries.toList()
-                .filter { it.name.startsWith("xl/worksheets/sheet") && it.name.endsWith(".xml") }
-                .sortedBy { entry ->
-                    entry.name.substringAfterLast("sheet").substringBefore(".xml").toIntOrNull() ?: 999
-                }
-
-            entries.forEachIndexed { idx, sheetEntry ->
-                val parser = XmlPullParserFactory.newInstance().newPullParser()
-                parser.setInput(zip.getInputStream(sheetEntry), "UTF-8")
-                val rows = mutableListOf<List<String>>()
-                var currentRow = mutableListOf<String>()
-                var cellType: String? = null
-                var cellColIndex: Int = -1
-                var cellVal = ""
-                var inFormula = false
-                var inRPh = false
-                var inValOrText = false
-                var ev = parser.eventType
-
-                while (ev != XmlPullParser.END_DOCUMENT) {
-                    when (ev) {
-                        XmlPullParser.START_TAG -> {
-                            val tag = parser.name.substringAfterLast(':')
-                            when (tag) {
-                                "row" -> {
-                                    currentRow = mutableListOf()
-                                }
-                                "c" -> {
-                                    cellType = parser.getAttributeValue(null, "t")
-                                    cellColIndex = parseExcelCellColumnIndex(parser.getAttributeValue(null, "r"))
-                                    cellVal = ""
-                                    inFormula = false
-                                    inRPh = false
-                                    inValOrText = false
-                                }
-                                "f" -> {
-                                    // 核心修复 (1000001558.jpg)：彻底忽略 <f> 公式标签，绝不把 IF(AND(...)) 公式拼接到结果里！
-                                    inFormula = true
-                                }
-                                "rPh" -> {
-                                    inRPh = true
-                                }
-                                "v", "t" -> {
-                                    if (!inFormula && !inRPh) {
-                                        inValOrText = true
-                                    }
-                                }
-                            }
-                        }
-                        XmlPullParser.TEXT -> {
-                            if (inValOrText && !inFormula && !inRPh) {
-                                cellVal += parser.text
-                            }
-                        }
-                        XmlPullParser.END_TAG -> {
-                            val tag = parser.name.substringAfterLast(':')
-                            when (tag) {
-                                "f" -> inFormula = false
-                                "rPh" -> inRPh = false
-                                "v", "t" -> inValOrText = false
-                                "c" -> {
-                                    val resolved = when (cellType) {
-                                        "s" -> {
-                                            val sIdx = cellVal.trim().toIntOrNull() ?: -1
-                                            sharedStrings.getOrElse(sIdx) { cellVal }
-                                        }
-                                        "b" -> if (cellVal.trim() == "1") "TRUE" else "FALSE"
-                                        "str", "inlineStr", "e" -> cellVal.trim()
-                                        else -> formatExcelNumericValue(cellVal)
-                                    }
-                                    // 核心修复 (1000001557.jpg)：根据单元格坐标 r="C5" 自动补齐前置空列，杜绝跳列错位！
-                                    if (cellColIndex >= 0) {
-                                        while (currentRow.size < cellColIndex) {
-                                            currentRow.add("")
-                                        }
-                                    }
-                                    currentRow.add(resolved)
-                                }
-                                "row" -> {
-                                    if (currentRow.any { it.isNotBlank() }) {
-                                        rows.add(currentRow)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ev = parser.next()
-                }
-                if (rows.isNotEmpty() || idx == 0) {
-                    val sTitle = workbookSheetNames.getOrNull(idx) ?: "Sheet${idx + 1}"
-                    sheets.add(ParsedExcelSheet(sTitle, rows))
-                }
-            }
-            sheets
-        }
-    }.getOrDefault(emptyList())
-}
-
-private fun parsePptxSlidesOffline(file: File): List<ParsedPptSlide> {
-    return runCatching {
-        ZipFile(file).use { zip ->
-            val slideEntries = zip.entries.toList()
-                .filter { it.name.startsWith("ppt/slides/slide") && it.name.endsWith(".xml") }
-                .sortedBy { it.name.filter { c -> c.isDigit() }.toIntOrNull() ?: 0 }
-
-            slideEntries.mapIndexed { idx, entry ->
-                val parser = XmlPullParserFactory.newInstance().newPullParser()
-                parser.setInput(zip.getInputStream(entry), "UTF-8")
-                val texts = mutableListOf<String>()
-                val para = StringBuilder()
-                var ev = parser.eventType
-                while (ev != XmlPullParser.END_DOCUMENT) {
-                    if (ev == XmlPullParser.TEXT) {
-                        para.append(parser.text)
-                    } else if (ev == XmlPullParser.END_TAG && parser.name.endsWith("p")) {
-                        val line = para.toString().trim()
-                        if (line.isNotEmpty()) texts.add(line)
-                        para.clear()
-                    }
-                    ev = parser.next()
-                }
-                ParsedPptSlide(
-                    slideNumber = idx + 1,
-                    title = texts.firstOrNull() ?: "Slide ${idx + 1}",
-                    bullets = texts.drop(1)
-                )
-            }
-        }
-    }.getOrDefault(emptyList())
-}
-
 @Composable
 private fun WordBottomToolBtn(
     label: String,
@@ -10734,66 +9861,19 @@ fun searchDocumentFileContent(item: FileItem, query: String): DocumentContentHit
     val ext = item.extension.lowercase()
     val mod = file.lastModified()
 
-    when (ext) {
-        "txt", "md", "log", "json", "xml", "html", "htm" -> {
+    when {
+        ext in setOf("txt", "md", "log", "json", "xml", "html", "htm", "csv", "tsv") -> {
             if (file.length() > 6L * 1024L * 1024L) return null
             val content = runCatching { TextEncodingDetector.readTextAutoCharset(file).content }.getOrNull().orEmpty()
             val snippet = buildSearchHitSnippet(content, cleanQuery) ?: return null
             return DocumentContentHit(file = item, locationLabel = "正文内容", snippet = snippet)
         }
-        "docx", "doc" -> {
-            if (file.length() > 20L * 1024L * 1024L) return null
-            val cached = GmyDocumentFastCache.wordPagesCache[item.path]?.takeIf { it.first == mod }?.second
-            val pages = cached ?: parseWordPagesOffline(file).also {
-                GmyDocumentFastCache.wordPagesCache[item.path] = mod to it
-            }
-            pages.forEachIndexed { pageIdx, pageText ->
-                val snippet = buildSearchHitSnippet(pageText, cleanQuery)
-                if (snippet != null) {
-                    return DocumentContentHit(file = item, locationLabel = "第 ${pageIdx + 1} 页", snippet = snippet)
-                }
-            }
-            return null
+        OpenDocumentOfficeEngine.isOfficeExtension(ext) -> {
+            val extracted = OpenDocumentOfficeEngine.extractSearchableText(file) ?: return null
+            val snippet = buildSearchHitSnippet(extracted, cleanQuery) ?: return null
+            return DocumentContentHit(file = item, locationLabel = "${ext.uppercase()} 正文", snippet = snippet)
         }
-        "xlsx", "xls", "csv" -> {
-            if (file.length() > 16L * 1024L * 1024L) return null
-            val cached = GmyDocumentFastCache.excelSheetsCache[item.path]?.takeIf { it.first == mod }?.second
-            val sheets = cached ?: parseExcelOrCsvOffline(file).also {
-                GmyDocumentFastCache.excelSheetsCache[item.path] = mod to it
-            }
-            sheets.forEach { sheet ->
-                for (row in sheet.rows) {
-                    val rowText = row.joinToString(" ").trim()
-                    val snippet = buildSearchHitSnippet(rowText, cleanQuery)
-                    if (snippet != null) {
-                        return DocumentContentHit(file = item, locationLabel = sheet.sheetName, snippet = snippet)
-                    }
-                }
-            }
-            return null
-        }
-        "pptx", "ppt" -> {
-            if (file.length() > 20L * 1024L * 1024L) return null
-            val cached = GmyDocumentFastCache.pptSlidesCache[item.path]?.takeIf { it.first == mod }?.second
-            val slides = cached ?: parsePptxSlidesOffline(file).also {
-                GmyDocumentFastCache.pptSlidesCache[item.path] = mod to it
-            }
-            slides.forEach { slide ->
-                val combined = buildString {
-                    append(slide.title)
-                    if (slide.bullets.isNotEmpty()) {
-                        append(' ')
-                        append(slide.bullets.joinToString(" "))
-                    }
-                }
-                val snippet = buildSearchHitSnippet(combined, cleanQuery)
-                if (snippet != null) {
-                    return DocumentContentHit(file = item, locationLabel = "幻灯片 ${slide.slideNumber}", snippet = snippet)
-                }
-            }
-            return null
-        }
-        "pdf" -> {
+        ext == "pdf" -> {
             if (file.length() > 25L * 1024L * 1024L) return null
             val cachedPages = GmyDocumentFastCache.pdfPageTextsCache[item.path]?.takeIf { it.first == mod }?.second
             val pages = cachedPages ?: run {

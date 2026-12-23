@@ -136,6 +136,11 @@
 -keep class androidx.compose.** { *; }
 -dontwarn androidx.compose.**
 
+# ---------- OpenDocument.core (libodr_jni.so JNI bindings) ----------
+
+-keep class app.opendocument.core.** { *; }
+-keep public class * extends java.lang.Exception
+
 # ---------- Miscellaneous suppression ----------
 
 -dontwarn javax.annotation.**

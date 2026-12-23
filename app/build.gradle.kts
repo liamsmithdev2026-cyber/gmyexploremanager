@@ -2,7 +2,6 @@
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
 }
@@ -21,7 +20,7 @@ val hasReleaseKeystore = keystorePropsFile.exists() &&
 
 android {
     namespace = "com.gmy.exploremanager"
-    compileSdk = 35
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.gmy.exploremanager"
@@ -32,6 +31,9 @@ android {
 
         vectorDrawables {
             useSupportLibrary = true
+        }
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
         buildConfigField("String", "FILE_PROVIDER_AUTHORITY", "\"com.gmy.exploremanager.fileprovider\"")
     }
@@ -77,12 +79,6 @@ android {
         abortOnError = false
     }
 
-    kotlin {
-        compilerOptions {
-            jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
-        }
-    }
-
     buildFeatures {
         compose = true
         buildConfig = true
@@ -96,7 +92,8 @@ android {
                 "**/libjniPdfium.so",
                 "**/libmodft2.so",
                 "**/libmodpdfium.so",
-                "**/libmodpng.so"
+                "**/libmodpng.so",
+                "**/libodr_jni.so"
             )
         }
         resources {
@@ -174,5 +171,8 @@ dependencies {
     // 7. MJ PDF Native Vector Rendering Engine (AndroidPdfViewer + PdfiumAndroid)
     implementation(project(":PdfiumAndroid"))
     implementation(project(":AndroidPdfViewer:android-pdf-viewer"))
+
+    // 8. OpenDocument.droid Native Office & ODF Rendering / Editing Engine (odr-core-android)
+    implementation("app.opendocument:odr-core-android:7.16.1")
 }
 

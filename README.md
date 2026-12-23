@@ -45,8 +45,8 @@
 整个 Gradle 工程包含 **3 个模块**：
 
 1. **`:app`** — 主应用程序模块（纯 Kotlin + Jetpack Compose）。
-2. **`:PdfiumAndroid`** — 本地 PDFium JNI C/C++ 与 Java 封装库（`namespace = "com.shockwave.pdfium"`，`minSdkVersion 23`, `targetSdkVersion 35`, 内置 `src/main/libs` 下的 `.so` 动态库）。
-3. **`:AndroidPdfViewer:android-pdf-viewer`** — 增强版离线矢量 PDF 阅读视图引擎（`namespace = "com.github.barteksc.pdfviewer"`，包含页边距裁剪检测 `CropMarginDetector`、文本选区 `TextSelectionManager`、高亮/下划线/笔记图章标注等扩展类）。
+2. **`:PdfiumAndroid`**（位于 `third_party/PdfiumAndroid`）— 本地 PDFium JNI C/C++ 与 Java 封装库（`namespace = "com.shockwave.pdfium"`，`minSdkVersion 23`, `targetSdkVersion 35`, 内置 `src/main/libs` 下的 `.so` 动态库）。
+3. **`:AndroidPdfViewer:android-pdf-viewer`**（位于 `third_party/AndroidPdfViewer/android-pdf-viewer`）— 增强版离线矢量 PDF 阅读视图引擎（`namespace = "com.github.barteksc.pdfviewer"`，包含页边距裁剪检测 `CropMarginDetector`、文本选区 `TextSelectionManager`、高亮/下划线/笔记图章标注等扩展类）。
 
 ### 2.2 `:app` 核心源码目录树（`app/src/main/java/com/gmy/exploremanager/`）
 
@@ -117,7 +117,10 @@ com/gmy/exploremanager/
     └── viewer/                             # 全格式离线查看器、视频引擎、悬浮小窗与图片编辑器
         ├── UniversalViewerRouter.kt        # 8 路文件类型路由器
         ├── NextPlayerMediaScreen.kt        # Media3 视频播放器 + SLRC 章节同步 + 系统通知栏 MediaStyle + TextureView 桌面圆角悬浮小窗
-        ├── GanderDocumentViewerScreen.kt   # PDF / Office / Markdown / 代码查看器
+        ├── GanderDocumentViewerScreen.kt   # PDF (MJ PDF 矢量渲染) / MT 文本与代码编辑器 / 桌面悬浮窗
+        ├── OpenDocumentOfficeEngine.kt     # OpenDocument.droid (odr-core-android) 原生 Office / ODF 引擎
+        ├── OdrPageWebView.kt               # OpenDocument.droid WebView 渲染与编辑桥接组件
+        ├── OpenDocumentOfficeViewerScreen.kt # Office / ODF / CSV 高保真阅读、编辑与 PPT 放映界面
         ├── ZoomImageGalleryScreen.kt       # 超清分块采样看图与滑动切图
         ├── PhotoEditorCanvasScreen.kt      # VIVO 风格构图裁剪、涂鸦（含箭头/马赛克/霓虹）、文字、橡皮擦编辑器
         ├── VideoListeningAbStore.kt / VideoAbListeningSheet.kt # 视频精细片段 AB 复读桥梁与配置存储
@@ -177,7 +180,8 @@ com/gmy/exploremanager/
 | **图像与编辑**   | `zoomimage-compose-coil3` / `coil-compose` / `photoeditor` / `palette-ktx` | `1.1.0` / `3.0.0` / `3.0.2` / `1.0.0`                        | 超清看图采样、涂鸦编辑、封面背景取色                   |
 | **快传网络栈**   | `okhttp` / `nanohttpd` / `gson` / `bouncycastle` / `zxing`   | `4.12.0` / `2.3.1` / `2.11.0` / `1.78.1` / `3.5.4`           | LocalSend v2 HTTPS/HTTP 收发、TLS 证书、二维码扫描     |
 | **存储与提权**   | `7-Zip-JBinding-4Android` AAR / `commons-compress` / `shizuku` / `guava` / `jna` | `16.02-2.03` / `1.27.1` / `13.1.5` / `33.3.1-android` / `5.15.0` | 20+ 格式免解压、`/Android/data` 与 Root 提权访问       |
-| **PDF 渲染**     | `:PdfiumAndroid` + `:AndroidPdfViewer:android-pdf-viewer`    | 本地源码子模块                                               | 高性能本地矢量 PDF 渲染与批注交互                      |
+| **PDF 渲染**     | `:PdfiumAndroid` + `:AndroidPdfViewer:android-pdf-viewer`    | 本地源码子模块 (`third_party/`)                              | 高性能本地矢量 PDF 渲染与批注交互                      |
+| **Office / ODF** | `app.opendocument:odr-core-android`                          | `7.16.1`                                                     | OpenDocument.droid 原生 C++ Office/ODF 高保真渲染与编辑 |
 
 ### 3.4 本地命令行构建与真机安装
 

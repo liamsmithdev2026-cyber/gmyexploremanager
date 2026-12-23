@@ -10,7 +10,7 @@ import android.util.Log
  * 负责初始化：
  * 1. NIO.2 文件系统与 Root / Shizuku 桥接器 (承接 MaterialFiles 底座)
  * 2. LocalSend 局域网组播发现守护协程 (承接 localsend-kotlin-main)
- * 3. Gander 离线文档渲染本地沙箱服务 (承接 gander-main)
+ * 3. OpenDocument.droid (odr-core-android) 离线 Office / ODF 渲染与编辑引擎 & MJ PDF 矢量渲染引擎
  */
 class GmyExploreApp : Application() {
 

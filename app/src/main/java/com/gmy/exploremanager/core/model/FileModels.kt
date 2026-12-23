@@ -27,7 +27,17 @@ enum class StorageCategory(
     DOCUMENT(
         displayName = "文档与资料",
         colorHex = 0xFFF59E0B,
-        extensions = setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "epub", "mobi", "csv", "json", "xml")
+        extensions = setOf(
+            "pdf", "doc", "docx", "docm", "dot", "dotx", "dotm",
+            "xls", "xlsx", "xlsm", "xlt", "xltx", "xltm", "xlm",
+            "ppt", "pptx", "pptm", "pot", "potx", "potm", "pps", "ppsx", "ppsm",
+            "odt", "fodt", "ott", "odm", "otm",
+            "ods", "fods", "ots",
+            "odp", "fodp", "otp",
+            "odg", "fodg", "otg",
+            "rtf", "pages", "numbers", "key",
+            "txt", "md", "epub", "mobi", "csv", "json", "xml"
+        )
     ),
     AUDIO(
         displayName = "音频与语音",

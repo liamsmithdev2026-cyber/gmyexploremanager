@@ -36,7 +36,7 @@ import java.io.File
  * 步骤 34 (Prompt 34) 完整实现：全格式零跳转内建预览与编辑总路由器 (UniversalViewerRouter.kt)
  *
  * 将文件管理器及外部系统 `ACTION_VIEW` 传入的任意文件精准分发至 4 大内建引擎组件：
- * 1. [GanderDocumentViewerScreen] -> PDF、DOCX、DOC、XLSX、XLS、CSV、PPTX、PPT、MD、TXT、JSON、XML、代码
+ * 1. [GanderDocumentViewerScreen] -> PDF（MJ PDF 原生矢量渲染）、Office/ODF（[OpenDocumentOfficeViewerScreen] / odr-core-android）、MD/TXT/代码（MT 编辑器）
  * 2. [NextPlayerMediaScreen]      -> MP4、MKV、AVI、MOV、WEBM、MP3、FLAC、WAV、M4A、OGG 等音视频
  * 3. [ZoomImageGalleryScreen]     -> JPG、PNG、WEBP、GIF、HEIC、DNG 超清分块采样看图与同目录左右滑动切图
  * 4. [PhotoEditorCanvasScreen]    -> VIVO 官方级构图裁剪、涂鸦、文字样式与橡皮擦工作台
