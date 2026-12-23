@@ -176,3 +176,47 @@ dependencies {
     implementation("app.opendocument:odr-core-android:7.16.1")
 }
 
+// 当本机未安装 Android NDK 时，AGP 的 strip*DebugSymbols 会跳过裁剪（导致 libodr_jni.so 携带 150MB+ 调试符号）。
+// 此处自动回退调用本机 llvm-strip --strip-unneeded，保留全部 JNI 动态导出符号并将 libodr_jni.so 从 154MB 精简至 ~12MB。
+tasks.matching { it.name == "stripReleaseDebugSymbols" || it.name == "stripDebugDebugSymbols" }.configureEach {
+    doLast {
+        val candidates = listOf(
+            file("C:/Program Files/LLVM/bin/llvm-strip.exe"),
+            file("/usr/bin/llvm-strip"),
+            file("/usr/local/bin/llvm-strip")
+        )
+        val llvmStrip = candidates.firstOrNull { it.isFile && it.canExecute() }
+            ?: run {
+                val exe = if (System.getProperty("os.name").lowercase().contains("win")) "llvm-strip.exe" else "llvm-strip"
+                System.getenv("PATH")?.split(File.pathSeparator)
+                    ?.map { File(it, exe) }
+                    ?.firstOrNull { it.isFile && it.canExecute() }
+            }
+        if (llvmStrip == null) {
+            logger.warn("llvm-strip not found; skipping fallback native symbol stripping.")
+            return@doLast
+        }
+        outputs.files.files.forEach { outRoot ->
+            if (!outRoot.exists()) return@forEach
+            outRoot.walkTopDown()
+                .filter { it.isFile && it.extension == "so" }
+                .forEach { soFile ->
+                    val before = soFile.length()
+                    val proc = ProcessBuilder(llvmStrip.absolutePath, "--strip-unneeded", soFile.absolutePath)
+                        .redirectErrorStream(true)
+                        .start()
+                    val output = proc.inputStream.bufferedReader().readText()
+                    val exitCode = proc.waitFor()
+                    if (exitCode == 0) {
+                        val after = soFile.length()
+                        if (before - after > 100_000) {
+                            logger.lifecycle("Stripped ${soFile.parentFile.name}/${soFile.name}: ${before / 1024}KB -> ${after / 1024}KB")
+                        }
+                    } else {
+                        logger.warn("llvm-strip failed for ${soFile.name} (exit=$exitCode): $output")
+                    }
+                }
+        }
+    }
+}
+

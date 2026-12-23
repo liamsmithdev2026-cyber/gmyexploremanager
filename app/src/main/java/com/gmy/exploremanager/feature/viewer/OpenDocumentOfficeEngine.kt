@@ -133,6 +133,8 @@ object OpenDocumentOfficeEngine {
     private var viewerServer: HttpServer? = null
     @Volatile
     private var viewerServerPort: Int = PREFERRED_SERVER_PORT
+    @Volatile
+    private var nativeLoaded: Boolean = false
 
     private val searchLock = Any()
     private var searchServer: HttpServer? = null
@@ -142,12 +144,32 @@ object OpenDocumentOfficeEngine {
     /** 搜索纯文本缓存（key = filePath, value = lastModified to plainText） */
     private val plainTextSearchCache = ConcurrentHashMap<String, Pair<Long, String>>()
 
+    /**
+     * 强制先触发 app.opendocument.core.Odr 静态初始化器（调用 NativeLibrary.load() 加载 libodr_jni.so），
+     * 防止 HttpServer() 构造函数先于 Odr 执行而抛出 UnsatisfiedLinkError: HttpServer.create()。
+     */
+    private fun ensureNativeLoaded() {
+        if (nativeLoaded) return
+        synchronized(this) {
+            if (nativeLoaded) return
+            try {
+                val id = Odr.identify()
+                Log.i(TAG, "odrcore native loaded: $id")
+            } catch (_: UnsatisfiedLinkError) {
+                System.loadLibrary("odr_jni")
+                Log.i(TAG, "odrcore native loaded via fallback: ${Odr.identify()}")
+            }
+            nativeLoaded = true
+        }
+    }
+
     fun isHostedUri(uri: Uri): Boolean =
         uri.scheme == "http" &&
             uri.authority == "$SERVER_URL_HOST:$viewerServerPort" &&
             uri.path?.startsWith("/file/") == true
 
     private fun ensureViewerServer(): HttpServer {
+        ensureNativeLoaded()
         synchronized(viewerLock) {
             viewerServer?.let { return it }
             val server = HttpServer()
@@ -155,12 +177,13 @@ object OpenDocumentOfficeEngine {
             viewerServerPort = port
             viewerServer = server
             startDaemonListenThread(server, "odr-viewer-http")
-            runCatching { Log.i(TAG, "odrcore initialized: ${Odr.identify()} on port=$port") }
+            Log.i(TAG, "odr viewer http server listening on 127.0.0.1:$port")
             return server
         }
     }
 
     private fun ensureSearchServer(): HttpServer {
+        ensureNativeLoaded()
         synchronized(searchLock) {
             searchServer?.let { return it }
             val server = HttpServer()
@@ -223,6 +246,7 @@ object OpenDocumentOfficeEngine {
         password: String?,
         filename: String?
     ): DecodedFile {
+        ensureNativeLoaded()
         val file = CoreFile(inputPath, filename).use { Odr.open(it) }
         if (!file.passwordEncrypted()) {
             return file
