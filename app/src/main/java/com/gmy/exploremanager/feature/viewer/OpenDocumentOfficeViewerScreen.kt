@@ -99,6 +99,9 @@ fun OpenDocumentOfficeViewerScreen(
 
     var loadState by remember(fileItem.path) { mutableStateOf<OdrLoadResult?>(null) }
     var isLoading by remember(fileItem.path) { mutableStateOf(true) }
+    var isWebViewCommitted by remember(fileItem.path) { mutableStateOf(false) }
+    var webViewGeneration by remember(fileItem.path) { mutableIntStateOf(0) }
+    var pendingRestorePlace by remember(fileItem.path) { mutableStateOf<String?>(null) }
     var selectedViewIndex by remember(fileItem.path) { mutableIntStateOf(0) }
     var pageErrorMessage by remember(fileItem.path) { mutableStateOf<String?>(null) }
 
@@ -137,8 +140,10 @@ fun OpenDocumentOfficeViewerScreen(
     LaunchedEffect(fileItem.path, password, pagingEnabled, singlePageMode, reloadNonce) {
         GmyTextEditorSessionManager.isMinimized = false
         isLoading = true
+        isWebViewCommitted = false
         pageErrorMessage = null
         val savedPlace = pageViewRef?.place ?: prefs.getString("place_${fileItem.path}", null)
+        pendingRestorePlace = savedPlace
         pageViewRef?.expectNewPage()
 
         val result = withContext(Dispatchers.IO) {
@@ -162,12 +167,6 @@ fun OpenDocumentOfficeViewerScreen(
                 val doc = result.document
                 val safeIdx = selectedViewIndex.coerceIn(0, (doc.views.size - 1).coerceAtLeast(0))
                 selectedViewIndex = safeIdx
-                pageViewRef?.let { pv ->
-                    pv.turnsPages = doc.singlePage
-                    pv.setDarkeningAllowed(nightEyeCareMode && doc.supportsDarkening)
-                    pv.restorePlace(savedPlace)
-                    pv.loadUrl(doc.views[safeIdx].url)
-                }
                 doc.views.getOrNull(safeIdx)?.sheetCut?.let { cut ->
                     viewerBanner = "表格较大，已智能渲染前 ${cut.renderedRows} 行 × ${cut.renderedColumns} 列（总计 ${cut.contentRows} 行）"
                 }
@@ -184,6 +183,14 @@ fun OpenDocumentOfficeViewerScreen(
                 showPasswordDialog = false
                 pageErrorMessage = result.message
             }
+        }
+    }
+
+    // 安全兜底：确保 WebView 渲染完成前显示柔和底色，超时自动揭罩避免遮挡
+    LaunchedEffect(activeView?.url, isLoading, webViewGeneration) {
+        if (!isLoading && activeView != null && !isWebViewCommitted) {
+            delay(2800L)
+            isWebViewCommitted = true
         }
     }
 
@@ -631,11 +638,9 @@ fun OpenDocumentOfficeViewerScreen(
                                     selected = selected,
                                     onClick = {
                                         if (selectedViewIndex != idx) {
+                                            isWebViewCommitted = false
+                                            pendingRestorePlace = null
                                             selectedViewIndex = idx
-                                            pageViewRef?.let { pv ->
-                                                pv.restorePlace(null)
-                                                pv.loadUrl(view.url)
-                                            }
                                             view.sheetCut?.let { cut ->
                                                 viewerBanner = "工作表「${view.name}」已渲染 ${cut.renderedRows}/${cut.contentRows} 行"
                                             }
@@ -738,86 +743,107 @@ fun OpenDocumentOfficeViewerScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // 原生 OdrPageWebView 容器
-            AndroidView(
-                factory = { ctx ->
-                    OdrPageWebView(ctx).apply {
-                        hostCallbacks = object : OdrPageWebView.HostCallbacks {
-                            override fun onPageFailed(reason: String) {
-                                pageErrorMessage = reason
-                            }
+            // 原生 OdrPageWebView 容器（带 key 自动重建防黑屏 + update 确定性加载 URL）
+            key(fileItem.path, webViewGeneration) {
+                AndroidView(
+                    factory = { ctx ->
+                        OdrPageWebView(ctx).apply {
+                            setBackgroundColor(if (nightEyeCareMode) 0xFF121418.toInt() else 0xFFEBEEF2.toInt())
+                            hostCallbacks = object : OdrPageWebView.HostCallbacks {
+                                override fun onPageCommitted() {
+                                    isWebViewCommitted = true
+                                }
 
-                            override fun onSearchChanged(count: Int, current: Int, complete: Boolean) {
-                                searchCount = count
-                                searchCurrent = current
-                            }
+                                override fun onPageFailed(reason: String) {
+                                    isWebViewCommitted = true
+                                    pageErrorMessage = reason
+                                }
 
-                            override fun onEditChanged(dirty: Boolean, undo: Boolean, redo: Boolean) {
-                                editsDirty = dirty
-                                canUndo = undo
-                                canRedo = redo
-                            }
+                                override fun onRendererGone() {
+                                    // WebView 渲染进程意外被系统回收时自动无缝重建，彻底杜绝黑屏
+                                    isWebViewCommitted = false
+                                    webViewGeneration++
+                                }
 
-                            override fun onEditRefused(reason: String) {
-                                viewerBanner = when (reason) {
-                                    "readOnly" -> "该区域为只读，无法编辑"
-                                    "formula" -> "该单元格为公式，暂不支持直接修改"
-                                    "formulaInvalid" -> "输入的公式格式无效"
-                                    "shapes" -> "图形对象暂不支持直接编辑"
-                                    "lastSlide" -> "至少保留 1 张幻灯片"
-                                    else -> "当前位置暂不支持该编辑操作"
+                                override fun onSearchChanged(count: Int, current: Int, complete: Boolean) {
+                                    searchCount = count
+                                    searchCurrent = current
+                                }
+
+                                override fun onEditChanged(dirty: Boolean, undo: Boolean, redo: Boolean) {
+                                    editsDirty = dirty
+                                    canUndo = undo
+                                    canRedo = redo
+                                }
+
+                                override fun onEditRefused(reason: String) {
+                                    viewerBanner = when (reason) {
+                                        "readOnly" -> "该区域为只读，无法编辑"
+                                        "formula" -> "该单元格为公式，暂不支持直接修改"
+                                        "formulaInvalid" -> "输入的公式格式无效"
+                                        "shapes" -> "图形对象暂不支持直接编辑"
+                                        "lastSlide" -> "至少保留 1 张幻灯片"
+                                        else -> "当前位置暂不支持该编辑操作"
+                                    }
+                                }
+
+                                override fun onSelectionStyleChanged(style: JSONObject) {
+                                    selectionStyle = style
+                                }
+
+                                override fun onTextScaleKnown(scale: Float?) {
+                                    pageSupportsTextScale = scale != null
+                                    if (scale != null) textScale = scale
+                                }
+
+                                override fun onSlideShowEnded() {
+                                    isPresenting = false
+                                    presenting = false
+                                }
+
+                                override fun onCellsStale(count: Int) {
+                                    if (count > 0) {
+                                        viewerBanner = "已修改单元格，保存后将重新计算 $count 个关联公式"
+                                    }
+                                }
+
+                                override fun onSingleTapToggleChrome() {
+                                    if (!isEditMode && !isPresenting) {
+                                        isImmersiveFullscreen = !isImmersiveFullscreen
+                                    }
                                 }
                             }
-
-                            override fun onSelectionStyleChanged(style: JSONObject) {
-                                selectionStyle = style
-                            }
-
-                            override fun onTextScaleKnown(scale: Float?) {
-                                pageSupportsTextScale = scale != null
-                                if (scale != null) textScale = scale
-                            }
-
-                            override fun onSlideShowEnded() {
-                                isPresenting = false
-                                presenting = false
-                            }
-
-                            override fun onCellsStale(count: Int) {
-                                if (count > 0) {
-                                    viewerBanner = "已修改单元格，保存后将重新计算 $count 个关联公式"
-                                }
-                            }
-
-                            override fun onSingleTapToggleChrome() {
-                                if (!isEditMode && !isPresenting) {
-                                    isImmersiveFullscreen = !isImmersiveFullscreen
-                                }
+                            pageViewRef = this
+                        }
+                    },
+                    update = { pv ->
+                        val doc = loadedDoc
+                        val view = activeView
+                        val allowDark = nightEyeCareMode && (doc?.supportsDarkening ?: false)
+                        pv.setDarkeningAllowed(allowDark)
+                        if (doc != null && view != null) {
+                            pv.turnsPages = doc.singlePage
+                            if (!pv.isCurrentlyShowing(view.url)) {
+                                pv.restorePlace(pendingRestorePlace)
+                                pendingRestorePlace = null
+                                pv.loadUrl(view.url)
                             }
                         }
-                        pageViewRef = this
-                        activeView?.let { v ->
-                            loadedDoc?.let { doc ->
-                                turnsPages = doc.singlePage
-                                setDarkeningAllowed(nightEyeCareMode && doc.supportsDarkening)
-                            }
-                            loadUrl(v.url)
-                        }
-                    }
-                },
-                onRelease = { pv ->
-                    pv.destroy()
-                    if (pageViewRef === pv) pageViewRef = null
-                },
-                modifier = Modifier.fillMaxSize()
-            )
+                    },
+                    onRelease = { pv ->
+                        pv.destroy()
+                        if (pageViewRef === pv) pageViewRef = null
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
 
-            // 加载遮罩
-            if (isLoading) {
+            // 加载遮罩（在文档翻译完成且 WebView 首帧提交前保持柔和背景遮罩，杜绝未绘制黑屏闪现）
+            if ((isLoading || (!isWebViewCommitted && loadedDoc != null)) && pageErrorMessage == null) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(bgColor.copy(alpha = 0.86f)),
+                        .background(bgColor),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(

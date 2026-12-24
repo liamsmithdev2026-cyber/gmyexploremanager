@@ -21,11 +21,14 @@ import android.view.MotionEvent
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
+import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.annotation.Keep
@@ -58,7 +61,9 @@ import kotlin.math.roundToInt
 class OdrPageWebView(context: Context) : WebView(context) {
 
     interface HostCallbacks {
+        fun onPageCommitted() {}
         fun onPageFailed(reason: String) {}
+        fun onRendererGone() {}
         fun onSearchChanged(count: Int, current: Int, complete: Boolean) {}
         fun onEditChanged(dirty: Boolean, canUndo: Boolean, canRedo: Boolean) {}
         fun onEditRefused(reason: String) {}
@@ -161,11 +166,20 @@ class OdrPageWebView(context: Context) : WebView(context) {
     )
 
     init {
+        layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        setBackgroundColor(0xFFEBEEF2.toInt())
+
         settings.builtInZoomControls = true
         settings.displayZoomControls = false
         settings.setSupportZoom(true)
         settings.defaultTextEncodingName = "UTF-8"
         settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.databaseEnabled = true
+        settings.cacheMode = WebSettings.LOAD_NO_CACHE
         settings.loadWithOverviewMode = true
         settings.useWideViewPort = true
         settings.allowFileAccess = false
@@ -177,12 +191,44 @@ class OdrPageWebView(context: Context) : WebView(context) {
         attachBridge(true)
         keepScreenOn = true
 
+        webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
+                Log.d(
+                    TAG,
+                    "JS [${consoleMessage.messageLevel()}] ${consoleMessage.message()} (${consoleMessage.sourceId()}:${consoleMessage.lineNumber()})"
+                )
+                return true
+            }
+        }
+
         webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest
+            ): WebResourceResponse? {
+                val uri = request.url
+                if (OpenDocumentOfficeEngine.isHostedUri(uri)) {
+                    val fetched = OpenDocumentOfficeEngine.fetchHostedResource(uri)
+                    if (fetched != null) {
+                        return WebResourceResponse(
+                            fetched.mimeType,
+                            fetched.encoding,
+                            fetched.statusCode,
+                            fetched.reasonPhrase,
+                            fetched.headers,
+                            fetched.body
+                        )
+                    }
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
             override fun onPageFinished(view: WebView, url: String) {
                 super.onPageFinished(view, url)
                 if (destroyed || isAwaitingNewPage || (loadedUrl != null && !isLoaded(url))) {
                     return
                 }
+                hostCallbacks?.onPageCommitted()
                 applyPlaceToRestore()
                 if (isOwnContent(url) && presenting) {
                     startSlideShow()
@@ -209,6 +255,7 @@ class OdrPageWebView(context: Context) : WebView(context) {
             override fun onPageCommitVisible(view: WebView, url: String) {
                 if (isLoaded(url)) {
                     wasCommitCalled = true
+                    hostCallbacks?.onPageCommitted()
                 }
             }
 
@@ -242,7 +289,7 @@ class OdrPageWebView(context: Context) : WebView(context) {
                 Log.e(TAG, "WebView renderer exited; crashed=${detail.didCrash()}")
                 (parent as? ViewGroup)?.removeView(this@OdrPageWebView)
                 destroy()
-                hostCallbacks?.onPageFailed("WebView 渲染进程已终止")
+                hostCallbacks?.onRendererGone()
                 return true
             }
 
@@ -250,6 +297,14 @@ class OdrPageWebView(context: Context) : WebView(context) {
                 view: WebView,
                 request: WebResourceRequest
             ): Boolean = !request.isForMainFrame || openExternal(request.url)
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        runCatching {
+            onResume()
+            resumeTimers()
         }
     }
 
@@ -420,7 +475,11 @@ class OdrPageWebView(context: Context) : WebView(context) {
         }
     }
 
+    private var hasAppliedDarkeningOnce = false
+
     fun setDarkeningAllowed(allowed: Boolean) {
+        if (hasAppliedDarkeningOnce && isDarkeningAllowed == allowed) return
+        hasAppliedDarkeningOnce = true
         isDarkeningAllowed = allowed
         applyDarkening()
     }
@@ -431,6 +490,7 @@ class OdrPageWebView(context: Context) : WebView(context) {
     @Suppress("DEPRECATION")
     private fun applyDarkening() {
         val darken = darkens
+        setBackgroundColor(if (darken) 0xFF121418.toInt() else 0xFFEBEEF2.toInt())
         applyColorScheme()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             isForceDarkAllowed = darken
@@ -463,6 +523,8 @@ class OdrPageWebView(context: Context) : WebView(context) {
         stopLoading()
         mainHandler.removeCallbacksAndMessages(null)
     }
+
+    fun isCurrentlyShowing(url: String): Boolean = loadedUrl == url
 
     override fun loadUrl(url: String) {
         if (!url.startsWith(JAVASCRIPT_SCHEME)) {

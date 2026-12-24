@@ -25,7 +25,9 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.Proxy
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -85,7 +87,7 @@ object OpenDocumentOfficeEngine {
 
     private const val TAG = "OdrOfficeEngine"
     private const val SERVER_BIND_ADDRESS = "127.0.0.1"
-    private const val SERVER_URL_HOST = "localhost"
+    private const val SERVER_URL_HOST = "127.0.0.1"
     private const val PREFERRED_SERVER_PORT = 29665
     private const val ANY_PORT = 0
     private const val SPREADSHEET_MAX_ROWS = 100000
@@ -135,6 +137,11 @@ object OpenDocumentOfficeEngine {
     private var viewerServerPort: Int = PREFERRED_SERVER_PORT
     @Volatile
     private var nativeLoaded: Boolean = false
+    // 强引用当前活跃的 DecodedFile 与 HtmlService，彻底防止 GC 触发 NativeResource.Destroyer 提前释放 C++ 底层文档！
+    @Volatile
+    private var activeDecodedFile: DecodedFile? = null
+    @Volatile
+    private var activeHtmlService: app.opendocument.core.HtmlService? = null
 
     private val searchLock = Any()
     private var searchServer: HttpServer? = null
@@ -163,21 +170,115 @@ object OpenDocumentOfficeEngine {
         }
     }
 
-    fun isHostedUri(uri: Uri): Boolean =
-        uri.scheme == "http" &&
-            uri.authority == "$SERVER_URL_HOST:$viewerServerPort" &&
-            uri.path?.startsWith("/file/") == true
+    fun isHostedUri(uri: Uri): Boolean {
+        if (uri.scheme != "http") return false
+        val auth = uri.authority ?: return false
+        val validHost = auth == "127.0.0.1:$viewerServerPort" || auth == "localhost:$viewerServerPort"
+        return validHost && uri.path?.startsWith("/file/") == true
+    }
+
+    data class HostedHttpResponse(
+        val mimeType: String,
+        val encoding: String?,
+        val statusCode: Int,
+        val reasonPhrase: String,
+        val headers: Map<String, String>,
+        val body: InputStream
+    )
+
+    /**
+     * 通过 Proxy.NO_PROXY 直连本机回环 127.0.0.1，彻底绕开手机端 Clash / VPN (tun0 / Fake-IP DNS) 与系统 HTTP 代理，
+     * 防止 WebView 请求本地文档资源被代理劫持、超时或黑屏。
+     */
+    fun fetchHostedResource(uri: Uri): HostedHttpResponse? {
+        if (!isHostedUri(uri)) return null
+        val pathWithQuery = buildString {
+            append(uri.encodedPath ?: "/")
+            uri.encodedQuery?.let {
+                append('?')
+                append(it)
+            }
+        }
+        val directUrl = "http://127.0.0.1:$viewerServerPort$pathWithQuery"
+        return try {
+            val conn = (URL(directUrl).openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+                connectTimeout = 5000
+                readTimeout = 30000
+                instanceFollowRedirects = false
+                requestMethod = "GET"
+            }
+            val code = conn.responseCode
+            val reason = conn.responseMessage?.takeIf { it.isNotBlank() } ?: if (code in 200..299) "OK" else "Error"
+            val rawContentType = conn.contentType ?: guessMimeFromPath(uri.path)
+            val mimeType = rawContentType.substringBefore(';').trim().ifBlank { "application/octet-stream" }
+            val charset = rawContentType.split(';')
+                .drop(1)
+                .map { it.trim() }
+                .firstOrNull { it.startsWith("charset=", ignoreCase = true) }
+                ?.substringAfter('=')
+                ?.trim()
+                ?.removeSurrounding("\"")
+                ?: if (mimeType.startsWith("text/") || mimeType == "application/javascript" || mimeType == "application/json" || mimeType == "image/svg+xml") "UTF-8" else null
+
+            val headers = LinkedHashMap<String, String>()
+            headers["Cache-Control"] = "no-store"
+            headers["Access-Control-Allow-Origin"] = "*"
+
+            val rawStream = if (code in 200..399) conn.inputStream else (conn.errorStream ?: java.io.ByteArrayInputStream(ByteArray(0)))
+            // 读入内存字节流并立即关闭 Socket 连接，防止 C++ 本地 HTTP Server 并发连接阻塞或连接泄露
+            val bytes = rawStream.use { it.readBytes() }
+            conn.disconnect()
+
+            HostedHttpResponse(
+                mimeType = mimeType,
+                encoding = charset,
+                statusCode = code,
+                reasonPhrase = reason,
+                headers = headers,
+                body = java.io.ByteArrayInputStream(bytes)
+            )
+        } catch (t: Throwable) {
+            Log.e(TAG, "fetchHostedResource failed for $directUrl", t)
+            null
+        }
+    }
+
+    private fun guessMimeFromPath(path: String?): String {
+        val lower = path?.lowercase().orEmpty()
+        return when {
+            lower.endsWith(".html") || lower.endsWith(".htm") -> "text/html"
+            lower.endsWith(".css") -> "text/css"
+            lower.endsWith(".js") || lower.endsWith(".mjs") -> "application/javascript"
+            lower.endsWith(".json") -> "application/json"
+            lower.endsWith(".svg") -> "image/svg+xml"
+            lower.endsWith(".png") -> "image/png"
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
+            lower.endsWith(".gif") -> "image/gif"
+            lower.endsWith(".webp") -> "image/webp"
+            lower.endsWith(".woff2") -> "font/woff2"
+            lower.endsWith(".woff") -> "font/woff"
+            lower.endsWith(".ttf") -> "font/ttf"
+            else -> "application/octet-stream"
+        }
+    }
 
     private fun ensureViewerServer(): HttpServer {
         ensureNativeLoaded()
         synchronized(viewerLock) {
-            viewerServer?.let { return it }
+            viewerServer?.let { existing ->
+                if (existing.isRunning()) return existing
+            }
             val server = HttpServer()
             val port = bindServer(server, PREFERRED_SERVER_PORT)
             viewerServerPort = port
             viewerServer = server
             startDaemonListenThread(server, "odr-viewer-http")
-            Log.i(TAG, "odr viewer http server listening on 127.0.0.1:$port")
+            // 等待 C++ HttpServer 监听循环真正进入 isRunning 状态，消除冷启动首次打开文档时的竞态黑屏
+            val deadline = System.currentTimeMillis() + 600L
+            while (!server.isRunning() && System.currentTimeMillis() < deadline) {
+                runCatching { Thread.sleep(10L) }
+            }
+            Log.i(TAG, "odr viewer http server listening on 127.0.0.1:$port running=${server.isRunning()}")
             return server
         }
     }
@@ -185,12 +286,18 @@ object OpenDocumentOfficeEngine {
     private fun ensureSearchServer(): HttpServer {
         ensureNativeLoaded()
         synchronized(searchLock) {
-            searchServer?.let { return it }
+            searchServer?.let { existing ->
+                if (existing.isRunning()) return existing
+            }
             val server = HttpServer()
             val port = bindServer(server, ANY_PORT)
             searchServerPort = port
             searchServer = server
             startDaemonListenThread(server, "odr-search-http")
+            val deadline = System.currentTimeMillis() + 600L
+            while (!server.isRunning() && System.currentTimeMillis() < deadline) {
+                runCatching { Thread.sleep(10L) }
+            }
             return server
         }
     }
@@ -225,6 +332,8 @@ object OpenDocumentOfficeEngine {
     fun clearViewerSession() {
         synchronized(viewerLock) {
             runCatching { viewerServer?.clear() }
+            activeHtmlService = null
+            activeDecodedFile = null
         }
     }
 
@@ -360,6 +469,9 @@ object OpenDocumentOfficeEngine {
                 val prefix = "odr${renderCounter.incrementAndGet()}"
                 val service = Html.translate(file, htmlConfig)
                 server.connectService(service, prefix)
+                // 保持强引用，防止 GC 提前释放 C++ 端的 HtmlService / DecodedFile
+                activeDecodedFile = file
+                activeHtmlService = service
 
                 val selectedViews = selectViews(file, service.listViews())
                 val hostedViews = selectedViews.map { view ->
@@ -536,7 +648,7 @@ object OpenDocumentOfficeEngine {
     }
 
     private fun fetchLocalHtml(urlStr: String): String? {
-        val conn = (URL(urlStr).openConnection() as? HttpURLConnection) ?: return null
+        val conn = (URL(urlStr).openConnection(Proxy.NO_PROXY) as? HttpURLConnection) ?: return null
         return try {
             conn.connectTimeout = 4000
             conn.readTimeout = 8000
