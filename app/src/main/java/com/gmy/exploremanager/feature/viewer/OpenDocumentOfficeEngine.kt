@@ -189,9 +189,15 @@ object OpenDocumentOfficeEngine {
     /**
      * 通过 Proxy.NO_PROXY 直连本机回环 127.0.0.1，彻底绕开手机端 Clash / VPN (tun0 / Fake-IP DNS) 与系统 HTTP 代理，
      * 防止 WebView 请求本地文档资源被代理劫持、超时或黑屏。
+     * 支持 GET / HEAD、透传 Range/Accept 请求头，并在瞬时连接抖动时自动重试一次。
      */
-    fun fetchHostedResource(uri: Uri): HostedHttpResponse? {
+    fun fetchHostedResource(
+        uri: Uri,
+        method: String = "GET",
+        requestHeaders: Map<String, String>? = null
+    ): HostedHttpResponse? {
         if (!isHostedUri(uri)) return null
+        val safeMethod = if (method.equals("HEAD", ignoreCase = true)) "HEAD" else "GET"
         val pathWithQuery = buildString {
             append(uri.encodedPath ?: "/")
             uri.encodedQuery?.let {
@@ -200,47 +206,76 @@ object OpenDocumentOfficeEngine {
             }
         }
         val directUrl = "http://127.0.0.1:$viewerServerPort$pathWithQuery"
-        return try {
-            val conn = (URL(directUrl).openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
-                connectTimeout = 5000
-                readTimeout = 30000
-                instanceFollowRedirects = false
-                requestMethod = "GET"
+        var lastError: Throwable? = null
+        for (attempt in 0 until 2) {
+            try {
+                val conn = (URL(directUrl).openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+                    connectTimeout = 5000
+                    readTimeout = 30000
+                    instanceFollowRedirects = false
+                    requestMethod = safeMethod
+                    requestHeaders?.forEach { (k, v) ->
+                        if (k.equals("Range", ignoreCase = true) ||
+                            k.equals("Accept", ignoreCase = true) ||
+                            k.equals("If-None-Match", ignoreCase = true) ||
+                            k.equals("If-Modified-Since", ignoreCase = true)
+                        ) {
+                            setRequestProperty(k, v)
+                        }
+                    }
+                }
+                val code = conn.responseCode
+                val reason = conn.responseMessage?.takeIf { it.isNotBlank() } ?: if (code in 200..299) "OK" else "Error"
+                val rawContentType = conn.contentType ?: guessMimeFromPath(uri.path)
+                val mimeType = rawContentType.substringBefore(';').trim().ifBlank { "application/octet-stream" }
+                val charset = rawContentType.split(';')
+                    .drop(1)
+                    .map { it.trim() }
+                    .firstOrNull { it.startsWith("charset=", ignoreCase = true) }
+                    ?.substringAfter('=')
+                    ?.trim()
+                    ?.removeSurrounding("\"")
+                    ?: if (mimeType.startsWith("text/") || mimeType == "application/javascript" || mimeType == "application/json" || mimeType == "image/svg+xml") "UTF-8" else null
+
+                val headers = LinkedHashMap<String, String>()
+                headers["Cache-Control"] = "no-store"
+                headers["Access-Control-Allow-Origin"] = "*"
+                conn.getHeaderField("Accept-Ranges")?.let { headers["Accept-Ranges"] = it }
+                conn.getHeaderField("ETag")?.let { headers["ETag"] = it }
+
+                val bytes = if (safeMethod == "HEAD") {
+                    ByteArray(0)
+                } else {
+                    val rawStream = if (code in 200..399) {
+                        conn.inputStream
+                    } else {
+                        conn.errorStream ?: java.io.ByteArrayInputStream(ByteArray(0))
+                    }
+                    // 读入内存字节流并立即关闭 Socket 连接，防止 C++ 本地 HTTP Server 并发连接阻塞或连接泄露
+                    rawStream.use { it.readBytes() }
+                }
+                if (safeMethod != "HEAD") {
+                    headers["Content-Length"] = bytes.size.toString()
+                }
+                conn.disconnect()
+
+                return HostedHttpResponse(
+                    mimeType = mimeType,
+                    encoding = charset,
+                    statusCode = code,
+                    reasonPhrase = reason,
+                    headers = headers,
+                    body = java.io.ByteArrayInputStream(bytes)
+                )
+            } catch (t: Throwable) {
+                lastError = t
+                if (attempt == 0) {
+                    runCatching { Thread.sleep(60L) }
+                }
             }
-            val code = conn.responseCode
-            val reason = conn.responseMessage?.takeIf { it.isNotBlank() } ?: if (code in 200..299) "OK" else "Error"
-            val rawContentType = conn.contentType ?: guessMimeFromPath(uri.path)
-            val mimeType = rawContentType.substringBefore(';').trim().ifBlank { "application/octet-stream" }
-            val charset = rawContentType.split(';')
-                .drop(1)
-                .map { it.trim() }
-                .firstOrNull { it.startsWith("charset=", ignoreCase = true) }
-                ?.substringAfter('=')
-                ?.trim()
-                ?.removeSurrounding("\"")
-                ?: if (mimeType.startsWith("text/") || mimeType == "application/javascript" || mimeType == "application/json" || mimeType == "image/svg+xml") "UTF-8" else null
-
-            val headers = LinkedHashMap<String, String>()
-            headers["Cache-Control"] = "no-store"
-            headers["Access-Control-Allow-Origin"] = "*"
-
-            val rawStream = if (code in 200..399) conn.inputStream else (conn.errorStream ?: java.io.ByteArrayInputStream(ByteArray(0)))
-            // 读入内存字节流并立即关闭 Socket 连接，防止 C++ 本地 HTTP Server 并发连接阻塞或连接泄露
-            val bytes = rawStream.use { it.readBytes() }
-            conn.disconnect()
-
-            HostedHttpResponse(
-                mimeType = mimeType,
-                encoding = charset,
-                statusCode = code,
-                reasonPhrase = reason,
-                headers = headers,
-                body = java.io.ByteArrayInputStream(bytes)
-            )
-        } catch (t: Throwable) {
-            Log.e(TAG, "fetchHostedResource failed for $directUrl", t)
-            null
         }
+        Log.e(TAG, "fetchHostedResource failed for $directUrl", lastError)
+        return null
     }
 
     private fun guessMimeFromPath(path: String?): String {
@@ -267,6 +302,9 @@ object OpenDocumentOfficeEngine {
         synchronized(viewerLock) {
             viewerServer?.let { existing ->
                 if (existing.isRunning()) return existing
+                Log.w(TAG, "odr viewer http server stopped unexpectedly; recreating instance")
+                runCatching { existing.clear() }
+                viewerServer = null
             }
             val server = HttpServer()
             val port = bindServer(server, PREFERRED_SERVER_PORT)
@@ -274,7 +312,7 @@ object OpenDocumentOfficeEngine {
             viewerServer = server
             startDaemonListenThread(server, "odr-viewer-http")
             // 等待 C++ HttpServer 监听循环真正进入 isRunning 状态，消除冷启动首次打开文档时的竞态黑屏
-            val deadline = System.currentTimeMillis() + 600L
+            val deadline = System.currentTimeMillis() + 800L
             while (!server.isRunning() && System.currentTimeMillis() < deadline) {
                 runCatching { Thread.sleep(10L) }
             }

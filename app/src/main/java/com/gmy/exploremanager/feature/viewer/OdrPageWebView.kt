@@ -111,6 +111,8 @@ class OdrPageWebView(context: Context) : WebView(context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var wasCommitCalled = false
+    private var commitRetryCount = 0
+    private var blankDomRetryCount = 0
     private var loadedUrl: String? = null
     private var isAwaitingNewPage = false
     private var isBridgeAttached = false
@@ -180,6 +182,7 @@ class OdrPageWebView(context: Context) : WebView(context) {
         settings.domStorageEnabled = true
         settings.databaseEnabled = true
         settings.cacheMode = WebSettings.LOAD_NO_CACHE
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         settings.loadWithOverviewMode = true
         settings.useWideViewPort = true
         settings.allowFileAccess = false
@@ -208,7 +211,11 @@ class OdrPageWebView(context: Context) : WebView(context) {
             ): WebResourceResponse? {
                 val uri = request.url
                 if (OpenDocumentOfficeEngine.isHostedUri(uri)) {
-                    val fetched = OpenDocumentOfficeEngine.fetchHostedResource(uri)
+                    val fetched = OpenDocumentOfficeEngine.fetchHostedResource(
+                        uri = uri,
+                        method = request.method ?: "GET",
+                        requestHeaders = request.requestHeaders
+                    )
                     if (fetched != null) {
                         return WebResourceResponse(
                             fetched.mimeType,
@@ -242,10 +249,30 @@ class OdrPageWebView(context: Context) : WebView(context) {
                 if (isOwnContent(url)) {
                     applyColorScheme()
                     askForTextScale()
+                    // 轻量 DOM 健康自检：防止极端情况下 WebView 渲染出空白文档却无提示
+                    val checkLoads = pageLoads
+                    mainHandler.postDelayed({
+                        if (destroyed || checkLoads != pageLoads || !isLoaded(url)) return@postDelayed
+                        evaluateJavascript(
+                            "(function(){var b=document.body;if(!b)return 'empty';" +
+                                "var hasText=(b.innerText||'').trim().length>0;" +
+                                "var hasEl=!!b.querySelector('img,svg,canvas,table,.odr-page,.odr-page-outer,x-p,tr,td,p,div');" +
+                                "return (hasText||hasEl)?'ok':'empty';})()"
+                        ) { status ->
+                            if (destroyed || checkLoads != pageLoads) return@evaluateJavascript
+                            if (status == "\"empty\"" && blankDomRetryCount < 1) {
+                                blankDomRetryCount++
+                                Log.w(TAG, "Detected empty rendered DOM, reloading once url=$url")
+                                clearCache(false)
+                                loadUrl(url)
+                            }
+                        }
+                    }, 700L)
                 }
                 mainHandler.postDelayed({
-                    if (!destroyed && !wasCommitCalled && isLoaded(url)) {
-                        Log.w(TAG, "WebView commit was not called, retrying url=$url")
+                    if (!destroyed && !wasCommitCalled && commitRetryCount < MAX_COMMIT_RETRIES && isLoaded(url)) {
+                        commitRetryCount++
+                        Log.w(TAG, "WebView commit was not called (retry=$commitRetryCount), retrying url=$url")
                         restorePlace(place)
                         loadUrl(url)
                     }
@@ -302,10 +329,26 @@ class OdrPageWebView(context: Context) : WebView(context) {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        resumeFromLifecycle()
+    }
+
+    /** 切回前台或锁屏解锁后主动唤醒 WebView 渲染管线并重绘，杜绝后台切回 GPU 纹理丢失黑屏 */
+    fun resumeFromLifecycle(expectedUrl: String? = null) {
+        if (destroyed) return
         runCatching {
             onResume()
             resumeTimers()
+            invalidate()
         }
+        if (!expectedUrl.isNullOrBlank() && loadedUrl != null && url.isNullOrBlank()) {
+            Log.w(TAG, "WebView URL lost after resume, reloading $expectedUrl")
+            loadUrl(expectedUrl)
+        }
+    }
+
+    fun pauseFromLifecycle() {
+        if (destroyed) return
+        runCatching { onPause() }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -528,7 +571,12 @@ class OdrPageWebView(context: Context) : WebView(context) {
 
     override fun loadUrl(url: String) {
         if (!url.startsWith(JAVASCRIPT_SCHEME)) {
+            val isSameUrl = isLoaded(url)
             wasCommitCalled = false
+            if (!isSameUrl) {
+                commitRetryCount = 0
+                blankDomRetryCount = 0
+            }
             attachBridge(isOwnContent(url))
             cancelZoom()
             mainHandler.removeCallbacksAndMessages(null)
@@ -774,6 +822,7 @@ class OdrPageWebView(context: Context) : WebView(context) {
         private const val DOUBLE_TAP_ZOOM = 2.5f
         private const val ZOOM_FRAMES = 30
         private const val PRINT_TIMEOUT_MS = 30000L
+        private const val MAX_COMMIT_RETRIES = 2
 
         private const val CURRENT_SLIDE =
             "var all = Array.prototype.slice.call(" +

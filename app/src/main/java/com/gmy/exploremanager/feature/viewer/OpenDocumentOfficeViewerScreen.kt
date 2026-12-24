@@ -41,6 +41,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.opendocument.core.DocumentType
 import com.gmy.exploremanager.core.model.FileItem
 import com.gmy.exploremanager.ui.formatReadableBytes
@@ -101,6 +104,7 @@ fun OpenDocumentOfficeViewerScreen(
     var isLoading by remember(fileItem.path) { mutableStateOf(true) }
     var isWebViewCommitted by remember(fileItem.path) { mutableStateOf(false) }
     var webViewGeneration by remember(fileItem.path) { mutableIntStateOf(0) }
+    var autoRecoveredOnce by remember(fileItem.path) { mutableStateOf(false) }
     var pendingRestorePlace by remember(fileItem.path) { mutableStateOf<String?>(null) }
     var selectedViewIndex by remember(fileItem.path) { mutableIntStateOf(0) }
     var pageErrorMessage by remember(fileItem.path) { mutableStateOf<String?>(null) }
@@ -186,12 +190,33 @@ fun OpenDocumentOfficeViewerScreen(
         }
     }
 
-    // 安全兜底：确保 WebView 渲染完成前显示柔和底色，超时自动揭罩避免遮挡
+    // 安全兜底 + 假死自愈：若 WebView 首帧迟迟未提交，先自动重建一次 WebView，避免任何极端情况黑屏卡死
     LaunchedEffect(activeView?.url, isLoading, webViewGeneration) {
-        if (!isLoading && activeView != null && !isWebViewCommitted) {
-            delay(2800L)
-            isWebViewCommitted = true
+        if (!isLoading && activeView != null && !isWebViewCommitted && pageErrorMessage == null) {
+            delay(3500L)
+            if (!isWebViewCommitted && pageErrorMessage == null) {
+                if (!autoRecoveredOnce) {
+                    autoRecoveredOnce = true
+                    webViewGeneration++
+                } else {
+                    isWebViewCommitted = true
+                }
+            }
         }
+    }
+
+    // 生命周期联动：切后台 / 锁屏解锁回到文档时主动唤醒 WebView 渲染管线，杜绝 GPU 纹理丢失黑屏
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, pageViewRef, activeView?.url) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> pageViewRef?.resumeFromLifecycle(activeView?.url)
+                Lifecycle.Event.ON_PAUSE -> pageViewRef?.pauseFromLifecycle()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // 同步夜间模式到 WebView（无需重新翻译）
